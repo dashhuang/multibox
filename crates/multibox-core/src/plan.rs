@@ -24,6 +24,12 @@ pub struct Plan {
     pub refused: Vec<String>,
     /// The source's `.multibox.toml`.
     pub config: Config,
+    /// Tracked paths that differ between the source HEAD and the target commit,
+    /// skipped from cloning so `git reset --hard` checks them out directly.
+    pub(crate) skipped_tracked: HashSet<String>,
+    /// Planning-time notices (for example caches left behind across major
+    /// engine versions).
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -66,12 +72,47 @@ fn read_index(repo: &Repo) -> (Option<Index>, Option<String>) {
     }
 }
 
+fn diff_tracked_paths(worktree: &Path, source_head: &str, target_commit: &str) -> HashSet<String> {
+    let Ok(out) = git::output(
+        worktree,
+        &[
+            "diff-tree",
+            "-r",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            source_head,
+            target_commit,
+        ],
+    ) else {
+        return HashSet::new();
+    };
+    out.split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Lists every file a new worktree should get from `source`, without writing.
 /// With `carry` off, only tracked files are selected. `frugal` skips caches
 /// that are only worth carrying when cloning is free. `share` marks the
 /// carried files adapters know to be written once, for a hard link.
 pub fn build_plan(
     source: &Path,
+    carry: bool,
+    frugal: bool,
+    share: bool,
+    threads: Option<usize>,
+) -> Result<Plan> {
+    build_plan_for_target(source, None, carry, frugal, share, threads)
+}
+
+/// Like [`build_plan`], taking the target commit the new worktree will check
+/// out so differing tracked files and incompatible major-version engine caches
+/// can be skipped before scanning or cloning.
+pub(crate) fn build_plan_for_target(
+    source: &Path,
+    target_commit: Option<&str>,
     carry: bool,
     frugal: bool,
     share: bool,
@@ -96,7 +137,28 @@ pub fn build_plan(
         }
     };
     let config = Config::load(&repo.worktree);
-    let projects = adapter::detect_enabled(&repo.worktree, &tracked, &config);
+    let source_head = target_commit.and_then(|_| {
+        git::output(
+            &repo.worktree,
+            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        )
+        .ok()
+        .map(|oid| oid.trim().to_owned())
+    });
+    let cross_commit = target_commit.filter(|target| source_head.as_deref() != Some(*target));
+    let skipped_tracked = match (source_head.as_deref(), cross_commit) {
+        (Some(head), Some(target)) if index.is_some() => {
+            diff_tracked_paths(&repo.worktree, head, target)
+        }
+        _ => HashSet::new(),
+    };
+    let mut projects = adapter::detect_enabled(&repo.worktree, &tracked, &config);
+    let warnings = match cross_commit {
+        Some(target) => {
+            adapter::skip_incompatible_unity_caches(&repo.worktree, target, carry, &mut projects)
+        }
+        None => Vec::new(),
+    };
     let rules = Rules::load(&repo.worktree, &projects, frugal, share, &config)?;
     let local_config = config.found && !tracked.contains(&CONFIG_FILE);
 
@@ -105,7 +167,11 @@ pub fn build_plan(
     let mut seen = HashSet::new();
     if let Some(index) = &index {
         for entry in &index.entries {
-            if entry.skip_worktree || entry.is_gitlink() || !seen.insert(entry.path.as_str()) {
+            if entry.skip_worktree
+                || entry.is_gitlink()
+                || skipped_tracked.contains(entry.path.as_str())
+                || !seen.insert(entry.path.as_str())
+            {
                 continue;
             }
             if entry.is_symlink() {
@@ -191,5 +257,7 @@ pub fn build_plan(
         summary,
         refused,
         config,
+        skipped_tracked,
+        warnings,
     })
 }

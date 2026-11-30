@@ -1,14 +1,21 @@
-use crate::scan::{DirEntry, Manifest};
+use crate::scan::{DirEntry, FileEntry, Manifest};
 use crate::sys::{self, Capability, Outcome};
 use crate::{join, thread_count};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const BATCH: usize = 64;
+
+/// Whole-directory reflinks on APFS are split one level deeper above this size
+/// so large caches (like `Library/Artifacts/00`..`ff`) run across threads, keep
+/// progress responsive, and limit any fallback to a single subdirectory.
+const WHOLE_DIR_SPLIT_FILES: usize = 2_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Strategy {
@@ -171,6 +178,89 @@ struct Tally {
     failures: Vec<Failure>,
 }
 
+struct WholeUnit<'a> {
+    rel: &'a str,
+    files: Range<usize>,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct WholeTally {
+    reflinked: u64,
+    failed: Vec<usize>,
+}
+
+fn file_range_under(files: &[FileEntry], dir: &str) -> Range<usize> {
+    let prefix = format!("{dir}/");
+    let start = files.partition_point(|file| file.rel.as_str() < prefix.as_str());
+    let end = start + files[start..].partition_point(|file| file.rel.starts_with(prefix.as_str()));
+    start..end
+}
+
+fn has_child_dir(sorted_whole: &[&str], dir: &str) -> bool {
+    let prefix = format!("{dir}/");
+    let at = sorted_whole.partition_point(|entry| *entry < prefix.as_str());
+    sorted_whole
+        .get(at)
+        .is_some_and(|entry| entry.starts_with(prefix.as_str()))
+}
+
+fn covered_by(rel: &str, selected: &HashSet<&str>) -> bool {
+    if selected.contains(rel) {
+        return true;
+    }
+    let mut cur = rel;
+    while let Some((parent, _)) = cur.rsplit_once('/') {
+        if selected.contains(parent) {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Picks non-overlapping clean subtrees to clone with a single directory
+/// reflink call, splitting very large subtrees down to their children so work
+/// stays parallel and fallbacks stay local.
+fn select_whole_units(manifest: &Manifest) -> Vec<WholeUnit<'_>> {
+    if manifest.whole_dirs.is_empty() || !manifest.files.is_sorted_by(|a, b| a.rel <= b.rel) {
+        return Vec::new();
+    }
+    let mut sorted_whole: Vec<&str> = manifest.whole_dirs.iter().map(String::as_str).collect();
+    sorted_whole.sort_unstable();
+    sorted_whole.dedup();
+
+    let mut top_down = sorted_whole.clone();
+    top_down.sort_by_key(|rel| (depth(rel), *rel));
+
+    let mut selected: HashSet<&str> = HashSet::new();
+    let mut units = Vec::new();
+    for dir in top_down {
+        if covered_by(dir, &selected) {
+            continue;
+        }
+        let range = file_range_under(&manifest.files, dir);
+        if range.is_empty() {
+            continue;
+        }
+        let slice = &manifest.files[range.clone()];
+        if slice.iter().any(|file| file.shared) {
+            continue;
+        }
+        if slice.len() > WHOLE_DIR_SPLIT_FILES && has_child_dir(&sorted_whole, dir) {
+            continue;
+        }
+        let bytes = slice.iter().map(|file| file.size).sum();
+        selected.insert(dir);
+        units.push(WholeUnit {
+            rel: dir,
+            files: range,
+            bytes,
+        });
+    }
+    units
+}
+
 /// Materialises `manifest` under `dst_root`, which must already exist.
 ///
 /// Per-file errors are collected in [`Report::failures`]; the call itself only
@@ -204,61 +294,138 @@ pub fn execute(
     }
 
     let failures = Mutex::new(Vec::new());
-    let mut dirs: Vec<&DirEntry> = manifest.dirs.iter().collect();
-    dirs.sort_by_key(|dir| depth(&dir.rel));
-    create_dirs(&dirs, &dst, threads, &failures);
+    let whole_units = if cfg!(target_os = "macos") && capability.reflink {
+        select_whole_units(manifest)
+    } else {
+        Vec::new()
+    };
 
-    let tallies = parallel(
-        &manifest.files,
-        threads,
-        BATCH,
-        Tally::default,
-        |tally, file| {
-            let from = join(&src, &file.rel);
-            let to = join(&dst, &file.rel);
-            // A link only works within a volume. Any other refusal, such as the
-            // filesystem's limit on links per file, falls back to a clone.
-            if file.shared && capability.same_volume {
-                match fs::hard_link(&from, &to) {
-                    Ok(()) => {
-                        tally.hard_linked += 1;
-                        tally.hard_linked_bytes += file.size;
-                        if let Some(progress) = options.progress {
-                            progress.files.fetch_add(1, Ordering::Relaxed);
-                            progress.bytes.fetch_add(file.size, Ordering::Relaxed);
-                        }
-                        return;
+    let mut whole_reflinked = 0u64;
+    let mut dirs_for_times: Vec<&DirEntry>;
+    let mut per_file: Vec<&FileEntry>;
+
+    if whole_units.is_empty() {
+        let mut dirs: Vec<&DirEntry> = manifest.dirs.iter().collect();
+        dirs.sort_by_key(|dir| depth(&dir.rel));
+        create_dirs(&dirs, &dst, threads, &failures);
+        dirs_for_times = dirs;
+        per_file = manifest.files.iter().collect();
+    } else {
+        let selected: HashSet<&str> = whole_units.iter().map(|unit| unit.rel).collect();
+        let mut covered_file = vec![false; manifest.files.len()];
+        for unit in &whole_units {
+            covered_file[unit.files.clone()].fill(true);
+        }
+
+        let mut uncovered_dirs: Vec<&DirEntry> = manifest
+            .dirs
+            .iter()
+            .filter(|dir| !covered_by(&dir.rel, &selected))
+            .collect();
+        uncovered_dirs.sort_by_key(|dir| depth(&dir.rel));
+        create_dirs(&uncovered_dirs, &dst, threads, &failures);
+
+        let indexed_units: Vec<(usize, &WholeUnit<'_>)> = whole_units.iter().enumerate().collect();
+        let whole_tallies = parallel(
+            &indexed_units,
+            threads,
+            1,
+            WholeTally::default,
+            |tally, (idx, unit)| {
+                let from = join(&src, unit.rel);
+                let to = join(&dst, unit.rel);
+                if sys::clone_dir(&from, &to).is_ok() {
+                    let count = unit.files.len() as u64;
+                    tally.reflinked += count;
+                    if let Some(progress) = options.progress {
+                        progress.files.fetch_add(count, Ordering::Relaxed);
+                        progress.bytes.fetch_add(unit.bytes, Ordering::Relaxed);
                     }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        tally.vanished += 1;
-                        return;
+                } else {
+                    tally.failed.push(*idx);
+                }
+            },
+        );
+
+        let mut fallback_indices = Vec::new();
+        for tally in whole_tallies {
+            whole_reflinked += tally.reflinked;
+            fallback_indices.extend(tally.failed);
+        }
+
+        per_file = manifest
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, file)| (!covered_file[idx]).then_some(file))
+            .collect();
+
+        if !fallback_indices.is_empty() {
+            let fallback_set: HashSet<&str> = fallback_indices
+                .iter()
+                .map(|idx| whole_units[*idx].rel)
+                .collect();
+            let mut fallback_dirs: Vec<&DirEntry> = manifest
+                .dirs
+                .iter()
+                .filter(|dir| covered_by(&dir.rel, &fallback_set))
+                .collect();
+            fallback_dirs.sort_by_key(|dir| depth(&dir.rel));
+            create_dirs(&fallback_dirs, &dst, threads, &failures);
+            uncovered_dirs.extend(fallback_dirs);
+            for idx in fallback_indices {
+                per_file.extend(manifest.files[whole_units[idx].files.clone()].iter());
+            }
+        }
+        dirs_for_times = uncovered_dirs;
+    }
+
+    let tallies = parallel(&per_file, threads, BATCH, Tally::default, |tally, file| {
+        let from = join(&src, &file.rel);
+        let to = join(&dst, &file.rel);
+        // A link only works within a volume. Any other refusal, such as the
+        // filesystem's limit on links per file, falls back to a clone.
+        if file.shared && capability.same_volume {
+            match fs::hard_link(&from, &to) {
+                Ok(()) => {
+                    tally.hard_linked += 1;
+                    tally.hard_linked_bytes += file.size;
+                    if let Some(progress) = options.progress {
+                        progress.files.fetch_add(1, Ordering::Relaxed);
+                        progress.bytes.fetch_add(file.size, Ordering::Relaxed);
                     }
-                    Err(_) => {}
+                    return;
                 }
-            }
-            match sys::clone_file(&from, &to, &capability) {
-                Ok(Outcome::Reflinked) => tally.reflinked += 1,
-                Ok(Outcome::Copied) => tally.copied += 1,
-                Ok(Outcome::Fallback) => {
-                    tally.copied += 1;
-                    tally.fallbacks += 1;
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    tally.vanished += 1;
+                    return;
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => tally.vanished += 1,
-                Err(error) => tally.failures.push(Failure {
-                    path: file.rel.clone(),
-                    error,
-                }),
+                Err(_) => {}
             }
-            if let Some(progress) = options.progress {
-                progress.files.fetch_add(1, Ordering::Relaxed);
-                progress.bytes.fetch_add(file.size, Ordering::Relaxed);
+        }
+        match sys::clone_file(&from, &to, &capability) {
+            Ok(Outcome::Reflinked) => tally.reflinked += 1,
+            Ok(Outcome::Copied) => tally.copied += 1,
+            Ok(Outcome::Fallback) => {
+                tally.copied += 1;
+                tally.fallbacks += 1;
             }
-        },
-    );
+            Err(err) if err.kind() == io::ErrorKind::NotFound => tally.vanished += 1,
+            Err(error) => tally.failures.push(Failure {
+                path: file.rel.clone(),
+                error,
+            }),
+        }
+        if let Some(progress) = options.progress {
+            progress.files.fetch_add(1, Ordering::Relaxed);
+            progress.bytes.fetch_add(file.size, Ordering::Relaxed);
+        }
+    });
 
     let mut report = Report {
         files: manifest.files.len() as u64,
         bytes: manifest.bytes,
+        reflinked: whole_reflinked,
         dirs: manifest.dirs.len() as u64,
         ..Report::default()
     };
@@ -283,9 +450,9 @@ pub fn execute(
     }
 
     // Children touch their parent's mtime, so directories go last and deepest first.
-    dirs.reverse();
+    dirs_for_times.sort_by_key(|dir| std::cmp::Reverse(depth(&dir.rel)));
     parallel(
-        &dirs,
+        &dirs_for_times,
         threads,
         64,
         || (),
@@ -324,5 +491,166 @@ mod tests {
         for target in ["/projects/gameplay/x", "/opt/sdk", "../relative"] {
             assert_eq!(rebase_link(Path::new(target), src, dst), Path::new(target));
         }
+    }
+
+    struct SubtreeFilter;
+
+    impl crate::TreeFilter for SubtreeFilter {
+        fn check(&self, rel: &str, _is_dir: bool) -> crate::Decision {
+            if rel.ends_with(".lock") {
+                crate::Decision::Exclude
+            } else {
+                crate::Decision::Include
+            }
+        }
+
+        fn includes_subtree(&self, dir: &str) -> bool {
+            dir == "cache/00" || dir == "cache/01" || dir == "cache/linked"
+        }
+    }
+
+    #[test]
+    fn whole_dir_cloning_copies_clean_subtrees_and_preserves_exclusions_and_cow() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        fs::create_dir_all(src.join("cache/00/nested")).unwrap();
+        fs::create_dir_all(src.join("cache/01")).unwrap();
+        fs::create_dir_all(src.join("cache/linked")).unwrap();
+        fs::write(src.join("cache/00/a.dat"), "alpha").unwrap();
+        fs::write(src.join("cache/00/nested/deep.dat"), "deep").unwrap();
+        fs::write(src.join("cache/01/b.dat"), "beta").unwrap();
+        fs::write(src.join("cache/secret.lock"), "do not clone").unwrap();
+        let canonical_src = fs::canonicalize(&src).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(canonical_src.join("cache/00"), src.join("cache/linked/ptr"))
+            .unwrap();
+
+        let manifest = crate::scan(
+            &src,
+            &crate::ScanRequest {
+                files: Vec::new(),
+                links: Vec::new(),
+                trees: vec!["cache".to_owned()],
+                filter: &SubtreeFilter,
+                threads: Some(2),
+            },
+        )
+        .unwrap();
+
+        assert!(manifest.whole_dirs.contains(&"cache/00".to_owned()));
+        assert!(manifest.whole_dirs.contains(&"cache/01".to_owned()));
+        assert!(!manifest.whole_dirs.contains(&"cache".to_owned()));
+        #[cfg(unix)]
+        assert!(!manifest.whole_dirs.contains(&"cache/linked".to_owned()));
+
+        fs::create_dir_all(&dst).unwrap();
+        let progress = Progress::default();
+        let report = execute(
+            &manifest,
+            &src,
+            &dst,
+            &Options {
+                strategy: Strategy::Auto,
+                threads: Some(2),
+                progress: Some(&progress),
+            },
+        )
+        .unwrap();
+
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.files, 3);
+        assert_eq!(progress.files.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            fs::read_to_string(dst.join("cache/00/a.dat")).unwrap(),
+            "alpha"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("cache/00/nested/deep.dat")).unwrap(),
+            "deep"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("cache/01/b.dat")).unwrap(),
+            "beta"
+        );
+        assert!(!dst.join("cache/secret.lock").exists());
+
+        // Copy-on-write isolation: mutating a whole-cloned file must leave src intact.
+        fs::write(dst.join("cache/00/a.dat"), "mutated").unwrap();
+        assert_eq!(
+            fs::read_to_string(src.join("cache/00/a.dat")).unwrap(),
+            "alpha"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(dst.join("cache/linked/ptr")).unwrap();
+            assert_eq!(target, fs::canonicalize(&dst).unwrap().join("cache/00"));
+        }
+    }
+
+    #[test]
+    fn whole_dir_fallback_handles_preexisting_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        let dst = temp.path().join("dst");
+        fs::create_dir_all(src.join("cache/00")).unwrap();
+        fs::write(src.join("cache/00/a.dat"), "alpha").unwrap();
+        fs::create_dir_all(dst.join("cache/00")).unwrap();
+
+        let manifest = crate::scan(
+            &src,
+            &crate::ScanRequest {
+                files: Vec::new(),
+                links: Vec::new(),
+                trees: vec!["cache".to_owned()],
+                filter: &SubtreeFilter,
+                threads: Some(2),
+            },
+        )
+        .unwrap();
+        let report = execute(&manifest, &src, &dst, &Options::default()).unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(
+            fs::read_to_string(dst.join("cache/00/a.dat")).unwrap(),
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn select_whole_units_splits_large_subtrees_and_skips_shared_files() {
+        let mut files = Vec::new();
+        for i in 0..=WHOLE_DIR_SPLIT_FILES {
+            let bucket = if i % 2 == 0 { "00" } else { "01" };
+            files.push(FileEntry {
+                rel: format!("cache/{bucket}/f{i:04}"),
+                size: 1,
+                modified: None,
+                shared: false,
+            });
+        }
+        files.push(FileEntry {
+            rel: "shared/a.dat".to_owned(),
+            size: 1,
+            modified: None,
+            shared: true,
+        });
+        files.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
+        let manifest = Manifest {
+            dirs: Vec::new(),
+            files,
+            links: Vec::new(),
+            bytes: 0,
+            skipped: Vec::new(),
+            whole_dirs: vec![
+                "cache".to_owned(),
+                "cache/00".to_owned(),
+                "cache/01".to_owned(),
+                "shared".to_owned(),
+            ],
+        };
+        let units = select_whole_units(&manifest);
+        let rels: Vec<&str> = units.iter().map(|unit| unit.rel).collect();
+        assert_eq!(rels, ["cache/00", "cache/01"]);
     }
 }

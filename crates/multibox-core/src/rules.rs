@@ -26,6 +26,57 @@ pub struct Rules {
     shared: Gitignore,
     literal_prefixes: Vec<String>,
     matches_anywhere: bool,
+    exclude_patterns: Vec<ExcludePattern>,
+    excludes_anywhere: bool,
+}
+
+struct ExcludePattern {
+    segments: Vec<String>,
+    /// Index of the first segment containing `**`, if any.
+    double_star_at: Option<usize>,
+}
+
+impl ExcludePattern {
+    fn parse(raw: &str) -> Option<ExcludePattern> {
+        let trimmed = raw.trim_end_matches('/');
+        if !raw.starts_with('/') && !trimmed.contains('/') {
+            // Unanchored bare pattern: can match at any depth.
+            return None;
+        }
+        let anchored = trimmed.trim_start_matches('/');
+        if anchored.is_empty() {
+            return None;
+        }
+        let segments: Vec<String> = anchored.split('/').map(str::to_owned).collect();
+        let double_star_at = segments.iter().position(|seg| seg.contains("**"));
+        Some(ExcludePattern {
+            segments,
+            double_star_at,
+        })
+    }
+
+    /// Conservatively reports whether this exclusion pattern could match any
+    /// entry strictly beneath `dir_segs`. False positives are safe; false
+    /// negatives must not happen.
+    fn may_match_under(&self, dir_segs: &[&str]) -> bool {
+        let seg_matches = |pat: &str, actual: &str| {
+            pat.contains(['*', '?', '[', '\\']) || pat.eq_ignore_ascii_case(actual)
+        };
+        if let Some(ds) = self.double_star_at {
+            let check_len = ds.min(dir_segs.len());
+            return self.segments[..check_len]
+                .iter()
+                .zip(&dir_segs[..check_len])
+                .all(|(pat, actual)| seg_matches(pat, actual));
+        }
+        if self.segments.len() <= dir_segs.len() {
+            return false;
+        }
+        self.segments[..dir_segs.len()]
+            .iter()
+            .zip(dir_segs)
+            .all(|(pat, actual)| seg_matches(pat, actual))
+    }
 }
 
 fn build(lines: &[String]) -> Result<Gitignore> {
@@ -56,13 +107,19 @@ impl Rules {
         let mut kept = Vec::new();
         let mut literal_prefixes = Vec::new();
         let mut matches_anywhere = false;
+        let mut exclude_patterns = Vec::new();
+        let mut excludes_anywhere = false;
         for line in lines {
             let line = line.trim_end();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             kept.push(line.to_owned());
-            if line.starts_with('!') {
+            if let Some(negated) = line.strip_prefix('!') {
+                match ExcludePattern::parse(negated) {
+                    Some(pattern) => exclude_patterns.push(pattern),
+                    None => excludes_anywhere = true,
+                }
                 continue;
             }
             if line.trim_end_matches('/').contains('/') {
@@ -72,6 +129,16 @@ impl Rules {
                 matches_anywhere = true;
             }
         }
+        for line in refused {
+            let line = line.trim_end();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+                continue;
+            }
+            match ExcludePattern::parse(line) {
+                Some(pattern) => exclude_patterns.push(pattern),
+                None => excludes_anywhere = true,
+            }
+        }
         Ok(Rules {
             matcher: build(&kept)?,
             refused: build(refused)?,
@@ -79,6 +146,8 @@ impl Rules {
             shared: build(&[])?,
             literal_prefixes,
             matches_anywhere,
+            exclude_patterns,
+            excludes_anywhere,
         })
     }
 
@@ -228,6 +297,17 @@ impl TreeFilter for Rules {
             _ => Decision::Descend,
         }
     }
+
+    fn includes_subtree(&self, dir: &str) -> bool {
+        if dir.is_empty() || self.excludes_anywhere || !self.includes(dir, true) {
+            return false;
+        }
+        let dir_segs: Vec<&str> = dir.split('/').collect();
+        !self
+            .exclude_patterns
+            .iter()
+            .any(|pattern| pattern.may_match_under(&dir_segs))
+    }
 }
 
 #[cfg(test)]
@@ -310,5 +390,38 @@ mod tests {
         assert!(rules.includes(&file, false));
         assert!(!rules.includes("web/node_modules/.tmp/other.json", false));
         assert!(rules.refuses("web/node_modules", true));
+    }
+
+    #[test]
+    fn includes_subtree_allows_clean_unity_subdirs_and_blocks_exclusions() {
+        let rules = rules(&[
+            "/client/Library/",
+            "!/client/Library/EditorInstance.json",
+            "!/client/Library/*.pid",
+            "!/client/Library/*-lock",
+            "!/client/Library/Pipeline/",
+            "!/client/Library/Search/*-lock",
+            "!/target/**/incremental/",
+        ]);
+        assert!(!rules.includes_subtree(""));
+        assert!(!rules.includes_subtree("client/Library"));
+        assert!(!rules.includes_subtree("client/Library/Search"));
+        assert!(!rules.includes_subtree("client/library/search"));
+        assert!(!rules.includes_subtree("client/Library/Pipeline"));
+        assert!(rules.includes_subtree("client/Library/Artifacts"));
+        assert!(rules.includes_subtree("client/Library/Artifacts/0a"));
+        assert!(rules.includes_subtree("client/Library/PackageCache"));
+
+        // An unanchored exclusion can match at any depth.
+        let unanchored = rules_from(&["/client/Library/", "!*.tmp"]);
+        assert!(!unanchored.includes_subtree("client/Library/Artifacts"));
+
+        // A `**` exclusion blocks subtrees under its prefix.
+        let cargo = rules_from(&["/target/", "!/target/**/incremental/"]);
+        assert!(!cargo.includes_subtree("target/debug"));
+    }
+
+    fn rules_from(lines: &[&str]) -> Rules {
+        rules(lines)
     }
 }

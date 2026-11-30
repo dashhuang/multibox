@@ -235,6 +235,22 @@ pub fn clone_file(src: &Path, dst: &Path, capability: &Capability) -> io::Result
     Ok(Outcome::Copied)
 }
 
+/// Clones an entire directory hierarchy in one APFS `clonefile` call on macOS.
+/// Only called for clean subtrees that contain no exclusions, symlinks, or
+/// hard-linked entries; callers fall back to per-file cloning on any error.
+#[cfg(target_os = "macos")]
+pub fn clone_dir(src: &Path, dst: &Path) -> io::Result<()> {
+    reflink_file(src, dst)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn clone_dir(_src: &Path, _dst: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "directory reflinks are only supported on macOS",
+    ))
+}
+
 pub fn create_link(_src: &Path, dst: &Path, target: &Path) -> io::Result<()> {
     symlink(target, dst)
 }

@@ -2,13 +2,14 @@ use crate::adapter;
 use crate::config::{CONFIG_FILE, Config};
 use crate::git::{self, Repo};
 use crate::index::{Index, Stat};
-use crate::plan::{Plan, PlanSummary, build_plan};
+use crate::plan::{Plan, PlanSummary, build_plan_for_target};
 use crate::record::{self, Record};
 use crate::rules::Rules;
 use crate::{Error, Result};
 use multibox_clone::{
     Capability, DirEntry, Manifest, Options, Progress, Report, Strategy, execute, free_space, probe,
 };
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -117,6 +118,9 @@ fn capture_databases(
     if first.is_empty() {
         return Ok(true);
     }
+    for file in &first {
+        plan.manifest.exclude_whole_ancestors(&file.rel);
+    }
     let mut dirs: Vec<String> = Vec::new();
     for file in &first {
         let mut path = file.rel.as_str();
@@ -142,6 +146,7 @@ fn capture_databases(
         links: Vec::new(),
         bytes,
         skipped: Vec::new(),
+        whole_dirs: Vec::new(),
     };
 
     for attempt in 0..DATABASE_ATTEMPTS {
@@ -254,6 +259,16 @@ fn clean_in_source(recorded: &Stat, actual: &Stat, index_time: (u32, u32)) -> bo
 /// keep its stale entry: rewriting it would tell git the clone's content is
 /// what the index records, and the edit would survive `reset --hard` unseen.
 pub(crate) fn refresh_stat(index: &mut Index, source: &Path, index_path: &Path, worktree: &Path) {
+    refresh_stat_skipping(index, source, index_path, worktree, &HashSet::new());
+}
+
+fn refresh_stat_skipping(
+    index: &mut Index,
+    source: &Path,
+    index_path: &Path,
+    worktree: &Path,
+    skip: &HashSet<String>,
+) {
     let Ok(index_meta) = fs::metadata(index_path) else {
         return;
     };
@@ -270,6 +285,11 @@ pub(crate) fn refresh_stat(index: &mut Index, source: &Path, index_path: &Path, 
                     (start..(start + chunk).min(entries))
                         .filter_map(|at| {
                             let path = &shared.entries[at].path;
+                            if skip.contains(path.as_str()) {
+                                // Not cloned; clear cached stat so `git reset --hard`
+                                // always checks out or removes the target version.
+                                return Some((at, Stat::default()));
+                            }
                             let original = fs::symlink_metadata(source.join(path)).ok()?;
                             let clone = fs::symlink_metadata(worktree.join(path)).ok()?;
                             let recorded = shared.stat(at).ok()?;
@@ -298,11 +318,12 @@ fn finish_checkout(plan: &mut Plan, new: &Repo) -> Result<()> {
         .index
         .as_mut()
         .ok_or_else(|| Error::new("no index to install"))?;
-    refresh_stat(
+    refresh_stat_skipping(
         index,
         &plan.repo.worktree,
         &plan.repo.index_path(),
         &new.worktree,
+        &plan.skipped_tracked,
     );
     fs::write(new.index_path(), index.to_worktree_bytes()?)?;
     git::quiet(&new.worktree, &["reset", "--hard", "--quiet"])
@@ -586,6 +607,114 @@ fn add_natively(
     })
 }
 
+fn parse_target_args(git_args: &[String]) -> Option<(Option<&str>, bool, bool)> {
+    let mut commit_ish: Option<&str> = None;
+    let mut explicit_branch_or_detach = false;
+    let mut no_guess_remote = false;
+    let mut after_double_dash = false;
+    let mut positional = 0usize;
+    let mut i = 0usize;
+    while i < git_args.len() {
+        let arg = git_args[i].as_str();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') && arg.len() > 1 {
+            match arg {
+                "--orphan" => return None,
+                "-b" | "-B" => {
+                    explicit_branch_or_detach = true;
+                    i += 2;
+                    continue;
+                }
+                "--reason" => {
+                    i += 2;
+                    continue;
+                }
+                "-d" | "--detach" => explicit_branch_or_detach = true,
+                "--no-guess-remote" => no_guess_remote = true,
+                flag if flag.starts_with("--orphan=") => return None,
+                flag if flag.starts_with("-b") || flag.starts_with("-B") => {
+                    explicit_branch_or_detach = true;
+                }
+                flag if !flag.starts_with("--") => {
+                    let bytes = &flag.as_bytes()[1..];
+                    for (pos, &byte) in bytes.iter().enumerate() {
+                        match byte {
+                            b'd' => explicit_branch_or_detach = true,
+                            b'b' | b'B' => {
+                                explicit_branch_or_detach = true;
+                                if pos + 1 == bytes.len() {
+                                    i += 1;
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if positional == 1 {
+            commit_ish = Some(arg);
+        }
+        positional += 1;
+        i += 1;
+    }
+    Some((commit_ish, explicit_branch_or_detach, no_guess_remote))
+}
+
+fn resolve_commit(dir: &Path, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    git::output(dir, &["rev-parse", "--verify", "--quiet", &spec])
+        .ok()
+        .map(|oid| oid.trim().to_owned())
+        .filter(|oid| !oid.is_empty())
+}
+
+/// Resolves the commit that `git worktree add` will check out so planning can
+/// skip differing tracked files and incompatible major-version engine caches.
+/// Returns `None` when the target is ambiguous or invalid, letting git itself
+/// report any error.
+fn resolve_target_commit(cwd: &Path, git_args: &[String], target_path: &str) -> Option<String> {
+    let (commit_ish, explicit_branch_or_detach, no_guess_remote) = parse_target_args(git_args)?;
+    if let Some(spec) = commit_ish {
+        return resolve_commit(cwd, spec);
+    }
+    if explicit_branch_or_detach {
+        return resolve_commit(cwd, "HEAD");
+    }
+    if let Some(name) = Path::new(target_path).file_name().and_then(|n| n.to_str()) {
+        if let Some(oid) = resolve_commit(cwd, &format!("refs/heads/{name}")) {
+            return Some(oid);
+        }
+        let guess_remote = !no_guess_remote
+            && git::output(cwd, &["config", "--type=bool", "worktree.guessRemote"])
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                != Some("false");
+        if guess_remote {
+            let pattern = format!("refs/remotes/*/{name}");
+            if let Ok(out) = git::output(cwd, &["for-each-ref", "--format=%(objectname)", &pattern])
+            {
+                let mut lines = out.lines().filter(|line| !line.is_empty());
+                match (lines.next(), lines.next()) {
+                    (Some(first), None) => return resolve_commit(cwd, first),
+                    (Some(_), Some(_)) => return None,
+                    (None, _) => {}
+                }
+            }
+        }
+    }
+    resolve_commit(cwd, "HEAD")
+}
+
 /// Creates a worktree, as `git worktree add` would, carrying over everything
 /// the plan selected. `cwd` is where a relative `path` is resolved.
 pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<AddOutcome> {
@@ -617,7 +746,15 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
         && !capability.reflink
         && capability.same_volume
         && config.share_write_once;
-    let mut plan = build_plan(&source, options.carry, frugal, share, options.threads)?;
+    let target_commit = resolve_target_commit(cwd, &options.git_args, &options.path);
+    let mut plan = build_plan_for_target(
+        &source,
+        target_commit.as_deref(),
+        options.carry,
+        frugal,
+        share,
+        options.threads,
+    )?;
     if strategy == Strategy::Reflink && !capability.reflink {
         return Err(Error::new(format!(
             "reflinks are unavailable here ({}, same volume: {}); run `git multibox doctor`",
@@ -626,6 +763,7 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
     }
 
     let mut warnings = config_warnings(&plan.config);
+    warnings.extend(plan.warnings.iter().cloned());
     if let Some(problem) = &plan.index_problem {
         warnings.push(format!(
             "source index not reused ({problem}); git will do a full checkout"
@@ -872,5 +1010,35 @@ mod tests {
         let recorded = stat((100, 5), 10);
         assert!(!clean_in_source(&recorded, &stat((100, 5), 10), (100, 5)));
         assert!(!clean_in_source(&recorded, &stat((100, 5), 10), (100, 4)));
+    }
+
+    #[test]
+    fn parses_target_commit_from_git_worktree_add_arguments() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_target_args(&s(&["-b", "feat", "../wt", "origin/legacy"])),
+            Some((Some("origin/legacy"), true, false))
+        );
+        assert_eq!(
+            parse_target_args(&s(&["-Bfeat", "../wt", "v1.0"])),
+            Some((Some("v1.0"), true, false))
+        );
+        assert_eq!(
+            parse_target_args(&s(&["--detach", "../wt"])),
+            Some((None, true, false))
+        );
+        assert_eq!(
+            parse_target_args(&s(&["--reason", "ci", "-df", "../wt"])),
+            Some((None, true, false))
+        );
+        assert_eq!(
+            parse_target_args(&s(&["--no-guess-remote", "../wt"])),
+            Some((None, false, true))
+        );
+        assert_eq!(
+            parse_target_args(&s(&["--", "-weird", "release"])),
+            Some((Some("release"), false, false))
+        );
+        assert_eq!(parse_target_args(&s(&["--orphan", "empty", "../wt"])), None);
     }
 }

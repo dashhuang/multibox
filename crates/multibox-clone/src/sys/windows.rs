@@ -764,6 +764,13 @@ pub fn set_dir_times(path: &Path, times: &Times) -> io::Result<()> {
     dir.set_times(update)
 }
 
+pub fn clone_dir(_src: &Path, _dst: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "directory reflinks are not supported on Windows",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

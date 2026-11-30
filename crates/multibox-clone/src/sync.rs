@@ -90,6 +90,7 @@ pub fn sync(
         links: Vec::new(),
         bytes,
         skipped: Vec::new(),
+        whole_dirs: Vec::new(),
     };
     let result = execute(
         &manifest,

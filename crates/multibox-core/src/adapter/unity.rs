@@ -49,7 +49,7 @@ impl Adapter for Unity {
     }
 
     fn excludes(&self, project: &Project) -> Vec<String> {
-        [
+        let mut patterns: Vec<String> = [
             // Records the PID of the editor that owns the source project.
             "Library/EditorInstance.json",
             // PIDs of helper processes. A new editor kills the process named in
@@ -77,7 +77,14 @@ impl Adapter for Unity {
         ]
         .iter()
         .map(|path| format!("/{}", project.path(path)))
-        .collect()
+        .collect();
+        patterns.extend(
+            project
+                .left_behind
+                .iter()
+                .map(|path| format!("/{}", project.path(path))),
+        );
+        patterns
     }
 
     fn expensive(&self, project: &Project, _sharing: bool) -> Vec<String> {
@@ -229,6 +236,31 @@ pub(super) fn editor_version(root: &Path) -> Option<String> {
     parse_version(&text)
 }
 
+pub(super) fn editor_version_at_commit(
+    worktree: &Path,
+    commit: &str,
+    project: &Project,
+) -> Option<String> {
+    let spec = format!("{commit}:{}", project.path(VERSION_FILE));
+    let text = crate::git::output(worktree, &["show", &spec]).ok()?;
+    parse_version(&text)
+}
+
+fn major_version(version: &str) -> Option<&str> {
+    let major = version.split('.').next()?;
+    (!major.is_empty() && major.bytes().all(|byte| byte.is_ascii_digit())).then_some(major)
+}
+
+/// Whether two Unity versions belong to different major release families
+/// (such as `2022.3` vs `2020.3`, or `6000.0` vs `2022.3`), where `Library/`
+/// cannot be reused and would only be rebuilt from scratch.
+pub(super) fn major_version_differs(source: &str, target: &str) -> bool {
+    match (major_version(source), major_version(target)) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
 fn parse_version(text: &str) -> Option<String> {
     text.lines()
         .find_map(|line| line.strip_prefix("m_EditorVersion:"))
@@ -320,5 +352,14 @@ mod tests {
             left_behind: Vec::new(),
         };
         assert!(Unity.includes(&root).contains(&"/Library/".to_owned()));
+    }
+
+    #[test]
+    fn detects_major_version_changes_without_blocking_same_major_upgrades() {
+        assert!(major_version_differs("2022.3.76f1", "2020.3.13f1"));
+        assert!(major_version_differs("6000.4.10f1", "2022.3.76f1"));
+        assert!(!major_version_differs("6000.4.10f1", "6000.6.0f1"));
+        assert!(!major_version_differs("2022.3.10f1", "2022.3.76f1"));
+        assert!(!major_version_differs("custom", "2022.3.76f1"));
     }
 }

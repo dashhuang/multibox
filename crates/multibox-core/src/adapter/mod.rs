@@ -197,6 +197,42 @@ pub(crate) fn unity_datastore_in_use(worktree: &Path, project: &Project) -> bool
     project.engine == "unity" && unity::datastore_in_use(&worktree.join(&project.root))
 }
 
+/// Marks any Unity project's `Library/` to be left behind when `target_commit`
+/// uses a different major Unity release than the source worktree, avoiding a
+/// costly clone of an incompatible cache before scanning or copying.
+pub(crate) fn skip_incompatible_unity_caches(
+    worktree: &Path,
+    target_commit: &str,
+    carry: bool,
+    projects: &mut [Project],
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for project in projects
+        .iter_mut()
+        .filter(|project| project.engine == "unity")
+    {
+        let Some(source) = project.version.as_deref() else {
+            continue;
+        };
+        let Some(target) = unity::editor_version_at_commit(worktree, target_commit, project) else {
+            continue;
+        };
+        if !unity::major_version_differs(source, &target) {
+            continue;
+        }
+        if !project.left_behind.iter().any(|path| path == "Library/") {
+            project.left_behind.push("Library/".to_owned());
+        }
+        if carry && worktree.join(&project.root).join("Library").is_dir() {
+            warnings.push(format!(
+                "Unity {} left behind: the source is on {source}, but the target branch uses {target}",
+                project.path("Library/")
+            ));
+        }
+    }
+    warnings
+}
+
 pub(crate) fn unity_cache_version_warning(worktree: &Path, project: &Project) -> Option<String> {
     let root = worktree.join(&project.root);
     if project.engine != "unity" || !root.join("Library").is_dir() {

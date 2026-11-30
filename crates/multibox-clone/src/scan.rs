@@ -19,6 +19,14 @@ pub enum Decision {
 
 pub trait TreeFilter: Sync {
     fn check(&self, rel: &str, is_dir: bool) -> Decision;
+
+    /// Whether every path strictly below `dir` is guaranteed to be included
+    /// by this filter (no exclusion or refusal pattern can match inside it).
+    /// Returning `false` is always safe and causes the directory to be cloned
+    /// entry by entry.
+    fn includes_subtree(&self, _dir: &str) -> bool {
+        false
+    }
 }
 
 impl<F: Fn(&str, bool) -> Decision + Sync> TreeFilter for F {
@@ -71,6 +79,29 @@ pub struct Manifest {
     pub bytes: u64,
     /// Entries that could not be represented or read during the scan.
     pub skipped: Vec<String>,
+    /// Directories whose entire source subtree is included in this manifest
+    /// (regular files and subdirectories only, with no exclusions, symlinks, or
+    /// unreadable entries). Platforms with recursive directory reflinks can
+    /// clone these in one call instead of file by file.
+    pub whole_dirs: Vec<String>,
+}
+
+impl Manifest {
+    /// Drops `rel` and every ancestor directory of `rel` from `whole_dirs`, so
+    /// callers that pull individual files out of the manifest (such as volatile
+    /// databases cloned ahead of the rest) never let a directory clone touch
+    /// them again.
+    pub fn exclude_whole_ancestors(&mut self, rel: &str) {
+        if self.whole_dirs.is_empty() {
+            return;
+        }
+        self.whole_dirs.retain(|dir| {
+            dir != rel
+                && !rel
+                    .strip_prefix(dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+    }
 }
 
 #[derive(Default)]
@@ -79,20 +110,21 @@ struct Found {
     files: Vec<FileEntry>,
     links: Vec<LinkEntry>,
     skipped: Vec<String>,
+    clean_dirs: Vec<(String, Vec<String>)>,
 }
 
 struct Queue {
-    state: Mutex<(Vec<String>, usize)>,
+    state: Mutex<(Vec<(String, bool)>, usize)>,
     wake: Condvar,
 }
 
 impl Queue {
-    fn next(&self) -> Option<String> {
+    fn next(&self) -> Option<(String, bool)> {
         let mut state = self.state.lock().unwrap();
         loop {
-            if let Some(dir) = state.0.pop() {
+            if let Some(item) = state.0.pop() {
                 state.1 += 1;
-                return Some(dir);
+                return Some(item);
             }
             if state.1 == 0 {
                 self.wake.notify_all();
@@ -102,7 +134,7 @@ impl Queue {
         }
     }
 
-    fn finish(&self, more: Vec<String>) {
+    fn finish(&self, more: Vec<(String, bool)>) {
         let mut state = self.state.lock().unwrap();
         state.0.extend(more);
         state.1 -= 1;
@@ -120,9 +152,10 @@ fn times_of(meta: &fs::Metadata) -> Option<Times> {
 fn walk_dir(
     root: &Path,
     rel: &str,
+    inherited_subtree: bool,
     filter: &dyn TreeFilter,
     found: &mut Found,
-    more: &mut Vec<String>,
+    more: &mut Vec<(String, bool)>,
 ) {
     let entries = match fs::read_dir(join(root, rel)) {
         Ok(entries) => entries,
@@ -131,11 +164,18 @@ fn walk_dir(
             return;
         }
     };
+    let subtree_included = inherited_subtree
+        || (!rel.is_empty()
+            && filter.check(rel, true) == Decision::Include
+            && filter.includes_subtree(rel));
+    let mut clean = subtree_included;
+    let mut child_dirs = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
                 found.skipped.push(format!("{rel}: {err}"));
+                clean = false;
                 continue;
             }
         };
@@ -144,6 +184,7 @@ fn walk_dir(
                 "{rel}/{:?}: name is not unicode",
                 entry.file_name()
             ));
+            clean = false;
             continue;
         };
         let child = if rel.is_empty() {
@@ -153,39 +194,65 @@ fn walk_dir(
         };
         let Ok(meta) = entry.metadata() else {
             found.skipped.push(format!("{child}: unreadable"));
+            clean = false;
             continue;
         };
         let kind = meta.file_type();
         if kind.is_symlink() {
-            if filter.check(&child, false) == Decision::Include {
+            clean = false;
+            if subtree_included || filter.check(&child, false) == Decision::Include {
                 found.links.push(LinkEntry { rel: child });
             }
         } else if kind.is_dir() {
-            match filter.check(&child, true) {
+            let decision = if subtree_included {
+                Decision::Include
+            } else {
+                filter.check(&child, true)
+            };
+            match decision {
                 Decision::Include => {
+                    if clean {
+                        child_dirs.push(child.clone());
+                    }
                     found.dirs.push(DirEntry {
                         rel: child.clone(),
                         times: times_of(&meta),
                     });
-                    more.push(child);
+                    more.push((child, subtree_included));
                 }
-                Decision::Descend => more.push(child),
-                Decision::Exclude => {}
+                Decision::Descend => {
+                    clean = false;
+                    more.push((child, false));
+                }
+                Decision::Exclude => {
+                    clean = false;
+                }
             }
-        } else if filter.check(&child, false) == Decision::Include {
-            found.files.push(FileEntry {
-                rel: child,
-                size: meta.len(),
-                modified: meta.modified().ok(),
-                shared: false,
-            });
+        } else {
+            if !kind.is_file() {
+                clean = false;
+            }
+            if subtree_included || filter.check(&child, false) == Decision::Include {
+                found.files.push(FileEntry {
+                    rel: child,
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                    shared: false,
+                });
+            } else {
+                clean = false;
+            }
         }
+    }
+    if clean {
+        found.clean_dirs.push((rel.to_owned(), child_dirs));
     }
 }
 
 fn walk_trees(root: &Path, req: &ScanRequest<'_>, threads: usize) -> Vec<Found> {
+    let initial: Vec<(String, bool)> = req.trees.iter().map(|rel| (rel.clone(), false)).collect();
     let queue = Queue {
-        state: Mutex::new((req.trees.clone(), 0)),
+        state: Mutex::new((initial, 0)),
         wake: Condvar::new(),
     };
     std::thread::scope(|scope| {
@@ -193,9 +260,16 @@ fn walk_trees(root: &Path, req: &ScanRequest<'_>, threads: usize) -> Vec<Found> 
             .map(|_| {
                 scope.spawn(|| {
                     let mut found = Found::default();
-                    while let Some(rel) = queue.next() {
+                    while let Some((rel, subtree_included)) = queue.next() {
                         let mut more = Vec::new();
-                        walk_dir(root, &rel, req.filter, &mut found, &mut more);
+                        walk_dir(
+                            root,
+                            &rel,
+                            subtree_included,
+                            req.filter,
+                            &mut found,
+                            &mut more,
+                        );
                         queue.finish(more);
                     }
                     found
@@ -251,6 +325,7 @@ pub fn scan(src_root: &Path, req: &ScanRequest<'_>) -> io::Result<Manifest> {
     let threads = thread_count(req.threads);
     let mut manifest = Manifest::default();
     let mut dirs: HashMap<String, DirEntry> = HashMap::new();
+    let mut clean_dirs: HashMap<String, Vec<String>> = HashMap::new();
 
     for found in walk_trees(&root, req, threads) {
         manifest.files.extend(found.files);
@@ -258,6 +333,9 @@ pub fn scan(src_root: &Path, req: &ScanRequest<'_>) -> io::Result<Manifest> {
         manifest.skipped.extend(found.skipped);
         for dir in found.dirs {
             dirs.insert(dir.rel.clone(), dir);
+        }
+        for (rel, children) in found.clean_dirs {
+            clean_dirs.insert(rel, children);
         }
     }
     manifest
@@ -311,5 +389,44 @@ pub fn scan(src_root: &Path, req: &ScanRequest<'_>) -> io::Result<Manifest> {
         .collect();
     manifest.dirs = dirs.into_values().collect();
     manifest.dirs.extend(stat_dirs(&root, unknown, threads));
+
+    if !clean_dirs.is_empty() {
+        // Explicit file/link requests must never be folded into a directory clone.
+        for path in req
+            .files
+            .iter()
+            .map(|(rel, _)| rel.as_str())
+            .chain(req.links.iter().map(String::as_str))
+        {
+            let mut cur = path;
+            clean_dirs.remove(cur);
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                clean_dirs.remove(parent);
+                cur = parent;
+            }
+        }
+        let dir_set: HashSet<&str> = manifest.dirs.iter().map(|dir| dir.rel.as_str()).collect();
+        let mut candidates: Vec<String> = clean_dirs
+            .keys()
+            .filter(|rel| dir_set.contains(rel.as_str()))
+            .cloned()
+            .collect();
+        // Propagate bottom-up so a directory is whole-cloneable only when every
+        // subdirectory beneath it is too.
+        candidates.sort_unstable_by_key(|rel| {
+            std::cmp::Reverse(rel.bytes().filter(|byte| *byte == b'/').count())
+        });
+        let mut whole = HashSet::new();
+        for rel in candidates {
+            if let Some(children) = clean_dirs.get(&rel) {
+                if children.iter().all(|child| whole.contains(child.as_str())) {
+                    whole.insert(rel);
+                }
+            }
+        }
+        let mut whole_dirs: Vec<String> = whole.into_iter().collect();
+        whole_dirs.sort_unstable();
+        manifest.whole_dirs = whole_dirs;
+    }
     Ok(manifest)
 }
