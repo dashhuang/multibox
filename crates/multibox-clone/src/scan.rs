@@ -199,13 +199,7 @@ fn walk_dir(
         };
         let kind = meta.file_type();
         if kind.is_symlink() {
-            // Only absolute symlinks may point into the source worktree and need
-            // rebasing; relative symlinks are preserved verbatim by APFS clonefile.
-            let is_relative =
-                fs::read_link(join(root, &child)).is_ok_and(|target| !target.is_absolute());
-            if !is_relative {
-                clean = false;
-            }
+            clean = false;
             if subtree_included || filter.check(&child, false) == Decision::Include {
                 found.links.push(LinkEntry { rel: child });
             }

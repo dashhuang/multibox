@@ -466,92 +466,6 @@ fn run_post_checkout(new: &Repo, observer: &dyn Observer) {
     }
 }
 
-fn dir_overlaps_carried(dir: &str, carried_roots: &[String]) -> bool {
-    if dir.is_empty() {
-        return !carried_roots.is_empty();
-    }
-    let dir_prefix = format!("{dir}/");
-    carried_roots.iter().any(|root| {
-        let root = root.trim_end_matches('/');
-        root == dir
-            || root.starts_with(&dir_prefix)
-            || dir
-                .strip_prefix(root)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
-}
-
-fn is_gitignore_path(path: &str) -> bool {
-    path == ".gitignore" || path.ends_with("/.gitignore")
-}
-
-fn is_gitignore_affecting(path: &str, carried_roots: &[String]) -> bool {
-    if !is_gitignore_path(path) {
-        return false;
-    }
-    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
-    dir_overlaps_carried(dir, carried_roots)
-}
-
-/// Whether `drop_unignored` needs to scan the new worktree for carried caches
-/// that the target commit does not ignore. Skipped when no ignored caches were
-/// carried or every `.gitignore` governing them is provably identical to the
-/// target commit.
-fn needs_drop_unignored(plan: &Plan) -> bool {
-    if plan.carried_cache_roots.is_empty() {
-        return false;
-    }
-    let Some(index) = &plan.index else {
-        return true;
-    };
-    if plan
-        .skipped_tracked
-        .iter()
-        .any(|path| is_gitignore_affecting(path, &plan.carried_cache_roots))
-    {
-        return true;
-    }
-    let Some(untracked) = &plan.untracked_entries else {
-        return true;
-    };
-    if untracked.iter().any(|entry| {
-        is_gitignore_affecting(entry, &plan.carried_cache_roots)
-            || (entry.ends_with('/')
-                && dir_overlaps_carried(entry.trim_end_matches('/'), &plan.carried_cache_roots))
-    }) {
-        return true;
-    }
-    let Ok(index_meta) = fs::metadata(plan.repo.index_path()) else {
-        return true;
-    };
-    let index_time = time_parts(index_meta.modified());
-    for (at, entry) in index.entries.iter().enumerate() {
-        if !is_gitignore_affecting(&entry.path, &plan.carried_cache_roots) {
-            continue;
-        }
-        let Ok(recorded) = index.stat(at) else {
-            return true;
-        };
-        let Ok(actual) = fs::symlink_metadata(plan.repo.worktree.join(&entry.path)) else {
-            return true;
-        };
-        if !clean_in_source(&recorded, &stat_of(&actual), index_time) {
-            return true;
-        }
-    }
-    // Staged .gitignore changes match the source disk but differ from HEAD.
-    let Ok(staged) = git::output(
-        &plan.repo.worktree,
-        &["diff-index", "--cached", "--name-only", "-z", "HEAD"],
-    ) else {
-        return true;
-    };
-    staged
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .any(|path| is_gitignore_affecting(path, &plan.carried_cache_roots))
-}
-
 /// Removes carried caches that the checked-out commit does not ignore.
 ///
 /// The plan picks caches by the source's `.gitignore` files. When the commit
@@ -966,7 +880,7 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
             ));
         }
         // Only now does the worktree hold the checked-out commit's own .gitignore files.
-        if options.carry && needs_drop_unignored(&plan) {
+        if options.carry {
             drop_unignored(&new, options.threads, &mut warnings);
         }
         warnings.extend(

@@ -303,7 +303,6 @@ pub fn execute(
     let mut whole_reflinked = 0u64;
     let mut dirs_for_times: Vec<&DirEntry>;
     let mut per_file: Vec<&FileEntry>;
-    let mut succeeded_whole: HashSet<&str> = HashSet::new();
 
     if whole_units.is_empty() {
         let mut dirs: Vec<&DirEntry> = manifest.dirs.iter().collect();
@@ -335,10 +334,7 @@ pub fn execute(
             |tally, (idx, unit)| {
                 let from = join(&src, unit.rel);
                 let to = join(&dst, unit.rel);
-                // Guard against a dirty working tree replacing a tracked directory with a symlink.
-                let is_real_dir =
-                    fs::symlink_metadata(&from).is_ok_and(|meta| meta.file_type().is_dir());
-                if is_real_dir && sys::clone_dir(&from, &to).is_ok() {
+                if sys::clone_dir(&from, &to).is_ok() {
                     let count = unit.files.len() as u64;
                     tally.reflinked += count;
                     if let Some(progress) = options.progress {
@@ -364,16 +360,11 @@ pub fn execute(
             .filter_map(|(idx, file)| (!covered_file[idx]).then_some(file))
             .collect();
 
-        let fallback_set: HashSet<&str> = fallback_indices
-            .iter()
-            .map(|idx| whole_units[*idx].rel)
-            .collect();
-        succeeded_whole = selected
-            .into_iter()
-            .filter(|dir| !fallback_set.contains(dir))
-            .collect();
-
         if !fallback_indices.is_empty() {
+            let fallback_set: HashSet<&str> = fallback_indices
+                .iter()
+                .map(|idx| whole_units[*idx].rel)
+                .collect();
             let mut fallback_dirs: Vec<&DirEntry> = manifest
                 .dirs
                 .iter()
@@ -449,10 +440,6 @@ pub fn execute(
     }
 
     for link in &manifest.links {
-        if covered_by(&link.rel, &succeeded_whole) {
-            report.links += 1;
-            continue;
-        }
         match clone_link(&join(&src, &link.rel), &join(&dst, &link.rel), &src, &dst) {
             Ok(()) => report.links += 1,
             Err(error) => report.failures.push(Failure {
@@ -533,8 +520,6 @@ mod tests {
         fs::write(src.join("cache/00/a.dat"), "alpha").unwrap();
         fs::write(src.join("cache/00/nested/deep.dat"), "deep").unwrap();
         fs::write(src.join("cache/01/b.dat"), "beta").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("a.dat", src.join("cache/00/rel-link")).unwrap();
         fs::write(src.join("cache/secret.lock"), "do not clone").unwrap();
         let canonical_src = fs::canonicalize(&src).unwrap();
         #[cfg(unix)]
@@ -599,11 +584,8 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let rel = fs::read_link(dst.join("cache/00/rel-link")).unwrap();
-            assert_eq!(rel, Path::new("a.dat"));
             let target = fs::read_link(dst.join("cache/linked/ptr")).unwrap();
             assert_eq!(target, fs::canonicalize(&dst).unwrap().join("cache/00"));
-            assert_eq!(report.links, 2);
         }
     }
 
