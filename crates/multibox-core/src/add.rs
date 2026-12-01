@@ -259,7 +259,7 @@ fn clean_in_source(recorded: &Stat, actual: &Stat, index_time: (u32, u32)) -> bo
 /// keep its stale entry: rewriting it would tell git the clone's content is
 /// what the index records, and the edit would survive `reset --hard` unseen.
 pub(crate) fn refresh_stat(index: &mut Index, source: &Path, index_path: &Path, worktree: &Path) {
-    refresh_stat_skipping(index, source, index_path, worktree, &HashSet::new());
+    refresh_stat_skipping(index, source, index_path, worktree, &HashSet::new(), None);
 }
 
 fn refresh_stat_skipping(
@@ -268,6 +268,7 @@ fn refresh_stat_skipping(
     index_path: &Path,
     worktree: &Path,
     skip: &HashSet<String>,
+    requested_threads: Option<usize>,
 ) {
     let Ok(index_meta) = fs::metadata(index_path) else {
         return;
@@ -275,8 +276,11 @@ fn refresh_stat_skipping(
     let index_time = time_parts(index_meta.modified());
     let shared: &Index = index;
     let entries = shared.entries.len();
-    let threads = std::thread::available_parallelism().map_or(4, usize::from);
-    let chunk = (entries / threads.min(16)).max(1);
+    let threads = match requested_threads {
+        Some(n) => multibox_clone::thread_count(Some(n)),
+        None => multibox_clone::thread_count(None).min(16),
+    };
+    let chunk = (entries / threads).max(1);
     let updates: Vec<(usize, Stat)> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..entries)
             .step_by(chunk)
@@ -313,7 +317,7 @@ fn refresh_stat_skipping(
 /// Installs the source index in the new worktree, then makes the worktree an
 /// exact checkout of its HEAD. Files the source had modified, staged or deleted
 /// are the only ones git has to touch.
-fn finish_checkout(plan: &mut Plan, new: &Repo) -> Result<()> {
+fn finish_checkout(plan: &mut Plan, new: &Repo, threads: Option<usize>) -> Result<()> {
     let index = plan
         .index
         .as_mut()
@@ -324,6 +328,7 @@ fn finish_checkout(plan: &mut Plan, new: &Repo) -> Result<()> {
         &plan.repo.index_path(),
         &new.worktree,
         &plan.skipped_tracked,
+        threads,
     );
     fs::write(new.index_path(), index.to_worktree_bytes()?)?;
     git::quiet(&new.worktree, &["reset", "--hard", "--quiet"])
@@ -459,6 +464,92 @@ fn run_post_checkout(new: &Repo, observer: &dyn Observer) {
     if let Err(err) = git::quiet(&new.worktree, &args) {
         observer.warn(&format!("post-checkout hook failed: {err}"));
     }
+}
+
+fn dir_overlaps_carried(dir: &str, carried_roots: &[String]) -> bool {
+    if dir.is_empty() {
+        return !carried_roots.is_empty();
+    }
+    let dir_prefix = format!("{dir}/");
+    carried_roots.iter().any(|root| {
+        let root = root.trim_end_matches('/');
+        root == dir
+            || root.starts_with(&dir_prefix)
+            || dir
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn is_gitignore_path(path: &str) -> bool {
+    path == ".gitignore" || path.ends_with("/.gitignore")
+}
+
+fn is_gitignore_affecting(path: &str, carried_roots: &[String]) -> bool {
+    if !is_gitignore_path(path) {
+        return false;
+    }
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    dir_overlaps_carried(dir, carried_roots)
+}
+
+/// Whether `drop_unignored` needs to scan the new worktree for carried caches
+/// that the target commit does not ignore. Skipped when no ignored caches were
+/// carried or every `.gitignore` governing them is provably identical to the
+/// target commit.
+fn needs_drop_unignored(plan: &Plan) -> bool {
+    if plan.carried_cache_roots.is_empty() {
+        return false;
+    }
+    let Some(index) = &plan.index else {
+        return true;
+    };
+    if plan
+        .skipped_tracked
+        .iter()
+        .any(|path| is_gitignore_affecting(path, &plan.carried_cache_roots))
+    {
+        return true;
+    }
+    let Some(untracked) = &plan.untracked_entries else {
+        return true;
+    };
+    if untracked.iter().any(|entry| {
+        is_gitignore_affecting(entry, &plan.carried_cache_roots)
+            || (entry.ends_with('/')
+                && dir_overlaps_carried(entry.trim_end_matches('/'), &plan.carried_cache_roots))
+    }) {
+        return true;
+    }
+    let Ok(index_meta) = fs::metadata(plan.repo.index_path()) else {
+        return true;
+    };
+    let index_time = time_parts(index_meta.modified());
+    for (at, entry) in index.entries.iter().enumerate() {
+        if !is_gitignore_affecting(&entry.path, &plan.carried_cache_roots) {
+            continue;
+        }
+        let Ok(recorded) = index.stat(at) else {
+            return true;
+        };
+        let Ok(actual) = fs::symlink_metadata(plan.repo.worktree.join(&entry.path)) else {
+            return true;
+        };
+        if !clean_in_source(&recorded, &stat_of(&actual), index_time) {
+            return true;
+        }
+    }
+    // Staged .gitignore changes match the source disk but differ from HEAD.
+    let Ok(staged) = git::output(
+        &plan.repo.worktree,
+        &["diff-index", "--cached", "--name-only", "-z", "HEAD"],
+    ) else {
+        return true;
+    };
+    staged
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .any(|path| is_gitignore_affecting(path, &plan.carried_cache_roots))
 }
 
 /// Removes carried caches that the checked-out commit does not ignore.
@@ -868,14 +959,14 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
         relocate(&plan, &new.worktree, &mut warnings)?;
         if plan.index.is_some() {
             let started = Instant::now();
-            finish_checkout(&mut plan, &new)?;
+            finish_checkout(&mut plan, &new, options.threads)?;
             observer.note(&format!(
                 "checked out in {:.1}s",
                 started.elapsed().as_secs_f32()
             ));
         }
         // Only now does the worktree hold the checked-out commit's own .gitignore files.
-        if options.carry {
+        if options.carry && needs_drop_unignored(&plan) {
             drop_unignored(&new, options.threads, &mut warnings);
         }
         warnings.extend(

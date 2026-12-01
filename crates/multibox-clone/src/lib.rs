@@ -70,7 +70,7 @@ const DEFAULT_MAX_THREADS: usize = 8;
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_MAX_THREADS: usize = 32;
 
-pub(crate) fn thread_count(requested: Option<usize>) -> usize {
+pub fn thread_count(requested: Option<usize>) -> usize {
     requested
         .unwrap_or_else(|| {
             std::thread::available_parallelism()

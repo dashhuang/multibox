@@ -199,6 +199,14 @@ fn check_repository(report: &mut Diagnosis, cwd: &Path) {
             );
             continue;
         }
+        if adapter::is_project_excluded(&project, &config) {
+            report.push(
+                "project",
+                Level::Info,
+                format!("{name}, excluded in {CONFIG_FILE}"),
+            );
+            continue;
+        }
         report.push("project", Level::Ok, name);
         if adapter::unity_datastore_in_use(&repo.worktree, &project) {
             report.push(

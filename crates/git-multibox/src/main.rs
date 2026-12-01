@@ -25,7 +25,7 @@ usage: git multibox add [<options>] <path> [<commit-ish>]
        git multibox finish [--keep-branch] [--wait] [--json] <worktree> [-- <merge options>]
        git multibox <list|lock|move|prune|repair|unlock> ...
        git multibox ui [<path>]
-       git multibox update [--check] [--force]
+       git multibox update [--check] [--force] [--json]
        git multibox init [--project <path>] [--to <path>] [--exclude <path>]... [--dry-run]
        git multibox doctor [--json]
        git multibox disk [--json] | disk --delete-original [--force]
@@ -108,7 +108,7 @@ impl Observer for Terminal {
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(250));
                 tick += 1;
-                if tick % 40 != 0 {
+                if tick % 8 != 0 {
                     continue;
                 }
                 let done = progress.files.load(Ordering::Relaxed);

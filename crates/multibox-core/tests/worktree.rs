@@ -1,8 +1,8 @@
 //! End-to-end tests against real git repositories in temporary directories.
 
 use multibox_core::{
-    AddOptions, FinishOptions, FinishOutcome, Mode, Observer, Record, RemoveOptions, add, finish,
-    git, purge_trash, remove,
+    AddOptions, FinishOptions, FinishOutcome, Mode, Observer, Record, RemoveOptions, adapter, add,
+    build_plan, diagnose, finish, git, purge_trash, remove,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1911,5 +1911,170 @@ fn add_skips_cloning_tracked_files_that_differ_on_target_branch() {
     assert_eq!(
         fs::read_to_string(wt.join("only_target.txt")).unwrap(),
         "added on target\n"
+    );
+}
+
+#[test]
+fn tracked_clean_subtrees_join_whole_dirs_while_tainted_ancestors_stay_out() {
+    let (_temp, repo) = unity_repo();
+    write(&repo, "clean_tree/sub/a.txt", "alpha\n");
+    write(&repo, "clean_tree/sub/b.txt", "beta\n");
+    write(&repo, "mixed_tree/tracked.txt", "tracked\n");
+    commit_all(&repo, "tracked subtrees");
+    // Place an untracked file in mixed_tree so mixed_tree must not be whole-cloned.
+    write(&repo, "mixed_tree/untracked.tmp", "scratch\n");
+
+    let plan = build_plan(&repo, true, false, false, Some(2)).unwrap();
+    assert!(
+        plan.manifest.whole_dirs.contains(&"clean_tree".to_owned()),
+        "{:?}",
+        plan.manifest.whole_dirs
+    );
+    assert!(
+        plan.manifest
+            .whole_dirs
+            .contains(&"clean_tree/sub".to_owned()),
+        "{:?}",
+        plan.manifest.whole_dirs
+    );
+    assert!(
+        !plan.manifest.whole_dirs.contains(&"mixed_tree".to_owned()),
+        "{:?}",
+        plan.manifest.whole_dirs
+    );
+
+    let outcome = add(&repo, &options("../wt", &["--detach"]), &Silent).unwrap();
+    let wt = repo.parent().unwrap().join("wt");
+    assert!(outcome.report.unwrap().failures.is_empty());
+    assert_eq!(status(&wt), "");
+    assert_eq!(
+        fs::read_to_string(wt.join("clean_tree/sub/a.txt")).unwrap(),
+        "alpha\n"
+    );
+    assert!(!wt.join("mixed_tree/untracked.tmp").exists());
+    // CoW isolation: editing a whole-cloned tracked file leaves the source untouched.
+    write(&wt, "clean_tree/sub/a.txt", "edited\n");
+    assert_eq!(
+        fs::read_to_string(repo.join("clean_tree/sub/a.txt")).unwrap(),
+        "alpha\n"
+    );
+}
+
+#[test]
+fn excluded_vendored_unity_subproject_does_not_cancel_unity_project_path() {
+    let (_temp, repo) = unity_repo();
+    write(
+        &repo,
+        "server/vendor/UniTask/ProjectSettings/ProjectVersion.txt",
+        "m_EditorVersion: 2022.3.76f1\n",
+    );
+    write(
+        &repo,
+        ".multibox.toml",
+        "[carry]\nexclude = [\"server/vendor/UniTask/\"]\n",
+    );
+    commit_all(&repo, "add excluded vendored unity subproject");
+
+    let diag = diagnose(&repo);
+    assert!(
+        diag.checks
+            .iter()
+            .any(|check| check.name == "project"
+                && check.detail.contains("excluded in .multibox.toml")),
+        "{:?}",
+        diag.checks
+    );
+
+    let outcome = add(&repo, &options("../wt", &["--detach"]), &Silent).unwrap();
+    let wt = fs::canonicalize(repo.parent().unwrap().join("wt")).unwrap();
+    let expected = wt.join("client").display().to_string();
+    assert_eq!(
+        outcome.environment,
+        vec![("UNITY_PROJECT_PATH".to_owned(), expected.clone())]
+    );
+    assert_eq!(
+        adapter::worktree_environment(&wt).unwrap(),
+        vec![("UNITY_PROJECT_PATH".to_owned(), expected)]
+    );
+}
+
+#[test]
+fn drop_unignored_still_runs_when_source_has_dirty_or_staged_gitignore() {
+    let (_temp, repo) = unity_repo();
+    write(&repo, "extra/.gitignore", "cache/\n");
+    write(&repo, "extra/keep.txt", "hello\n");
+    commit_all(&repo, "nested gitignore");
+    write(&repo, "extra/cache/data.bin", "payload\n");
+    local_config(&repo, "[carry]\ninclude = [\"/extra/cache/\"]\n");
+
+    // Stage a change that removes the ignore rule in source without committing it,
+    // then add a worktree on an earlier commit that lacks extra/.gitignore.
+    sh(&repo, &["branch", "before-ignore", "HEAD^"]);
+    let outcome = add(
+        &repo,
+        &options("../wt-old", &["-b", "from-old", "before-ignore"]),
+        &Silent,
+    )
+    .unwrap();
+    let wt_old = repo.parent().unwrap().join("wt-old");
+    assert!(!wt_old.join("extra/cache").exists());
+    assert_eq!(status(&wt_old), "");
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("left behind") && w.contains("extra")),
+        "{:?}",
+        outcome.warnings
+    );
+
+    // Staged .gitignore addition in source: HEAD does not ignore it, so HEAD worktree drops it.
+    write(&repo, "extra_staged/keep.txt", "hi\n");
+    commit_all(&repo, "extra_staged");
+    write(&repo, "extra_staged/.gitignore", "tmp/\n");
+    sh(&repo, &["add", "extra_staged/.gitignore"]);
+    write(&repo, "extra_staged/tmp/item.bin", "x\n");
+    local_config(&repo, "[carry]\ninclude = [\"/extra_staged/tmp/\"]\n");
+    let outcome_staged = add(&repo, &options("../wt-staged-gi", &["--detach"]), &Silent).unwrap();
+    let wt_staged = repo.parent().unwrap().join("wt-staged-gi");
+    assert!(!wt_staged.join("extra_staged/tmp").exists());
+    assert_eq!(status(&wt_staged), "");
+    assert!(
+        outcome_staged
+            .warnings
+            .iter()
+            .any(|w| w.contains("left behind") && w.contains("extra_staged/tmp")),
+        "{:?}",
+        outcome_staged.warnings
+    );
+    sh(
+        &repo,
+        &["reset", "-q", "HEAD", "--", "extra_staged/.gitignore"],
+    );
+    fs::remove_file(repo.join("extra_staged/.gitignore")).unwrap();
+    fs::remove_dir_all(repo.join("extra_staged/tmp")).unwrap();
+
+    // Untracked nested .gitignore on source disk: new worktree at HEAD must drop it.
+    write(&repo, "extra2/keep.txt", "hi\n");
+    commit_all(&repo, "extra2");
+    write(&repo, "extra2/.gitignore", "tmp/\n");
+    write(&repo, "extra2/tmp/item.bin", "x\n");
+    local_config(&repo, "[carry]\ninclude = [\"/extra2/tmp/\"]\n");
+    let outcome2 = add(
+        &repo,
+        &options("../wt-untracked-gi", &["--detach"]),
+        &Silent,
+    )
+    .unwrap();
+    let wt2 = repo.parent().unwrap().join("wt-untracked-gi");
+    assert!(!wt2.join("extra2/tmp").exists());
+    assert_eq!(status(&wt2), "");
+    assert!(
+        outcome2
+            .warnings
+            .iter()
+            .any(|w| w.contains("left behind") && w.contains("extra2/tmp")),
+        "{:?}",
+        outcome2.warnings
     );
 }

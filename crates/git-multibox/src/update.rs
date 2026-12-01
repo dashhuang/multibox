@@ -26,6 +26,7 @@ const NOTICES: &str = "multibox-THIRD-PARTY-LICENSES.md";
 struct Options {
     check: bool,
     force: bool,
+    json: bool,
 }
 
 impl Options {
@@ -35,6 +36,7 @@ impl Options {
             match arg.as_str() {
                 "--check" => options.check = true,
                 "--force" => options.force = true,
+                "--json" => options.json = true,
                 other => return Err(format!("unknown update option {other}")),
             }
         }
@@ -337,13 +339,39 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let options = Options::parse(args)?;
     let release = latest()?;
     let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|err| err.to_string())?;
-    println!("Current: {current}; latest: {}", release.version);
-    if release.version <= current && !options.force {
-        println!("Multibox is up to date.");
+    let up_to_date = release.version <= current;
+    if up_to_date && !options.force {
+        if options.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "current": current.to_string(),
+                    "latest": release.version.to_string(),
+                    "upToDate": true,
+                    "updated": false,
+                })
+            );
+        } else {
+            println!("Current: {current}; latest: {}", release.version);
+            println!("Multibox is up to date.");
+        }
         return Ok(ExitCode::SUCCESS);
     }
     if options.check {
-        println!("Run `git multibox update` to install {}.", release.tag);
+        if options.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "current": current.to_string(),
+                    "latest": release.version.to_string(),
+                    "upToDate": false,
+                    "updated": false,
+                })
+            );
+        } else {
+            println!("Current: {current}; latest: {}", release.version);
+            println!("Run `git multibox update` to install {}.", release.tag);
+        }
         return Ok(ExitCode::SUCCESS);
     }
     let target = target()?;
@@ -357,11 +385,14 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let directory = executable
         .parent()
         .ok_or("cannot find the installation directory")?;
-    println!(
-        "Updating {} in {} (command and window)",
-        release.tag,
-        directory.display()
-    );
+    if !options.json {
+        println!("Current: {current}; latest: {}", release.version);
+        println!(
+            "Updating {} in {} (command and window)",
+            release.tag,
+            directory.display()
+        );
+    }
     let _lock = lock_installation(directory)?;
     let staging = tempfile::Builder::new()
         .prefix(".multibox-update-")
@@ -378,11 +409,24 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     )?;
     let package = unpack(&archive, staging.path(), &package)?;
     install(&package, &executable, |cli| self_replace::self_replace(cli))?;
-    println!(
-        "Updated Multibox to {} in {}. Restart any open Multibox window to use the new version.",
-        release.tag,
-        directory.display()
-    );
+    if options.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "current": current.to_string(),
+                "latest": release.version.to_string(),
+                "upToDate": false,
+                "updated": true,
+                "directory": directory.display().to_string(),
+            })
+        );
+    } else {
+        println!(
+            "Updated Multibox to {} in {}. Restart any open Multibox window to use the new version.",
+            release.tag,
+            directory.display()
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -390,6 +434,28 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn parses_update_options_including_json() {
+        let s = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            Options::parse(&s(&["--check", "--json"])).unwrap(),
+            Options {
+                check: true,
+                force: false,
+                json: true,
+            }
+        );
+        assert_eq!(
+            Options::parse(&s(&["--force", "--json"])).unwrap(),
+            Options {
+                check: false,
+                force: true,
+                json: true,
+            }
+        );
+        assert!(Options::parse(&s(&["--check", "--force"])).is_err());
+    }
 
     #[test]
     fn stable_releases_only_download_from_the_multibox_repository() {
