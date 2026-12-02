@@ -9,8 +9,8 @@ use multibox_core::{
     AddOptions, CONFIG_FILE, Config, FinishOptions, FinishOutcome, InitOptions, InitOutcome, Level,
     MigrateOptions, Mode, Mount, Observer, Progress, RemoveOptions, SetupOptions, adapter, add,
     check_kept, delete_kept, diagnose, disk::size_text, disk_status, finish, git, grow,
-    grow_enabled, init, kept_originals, migrate, plan_grow, plan_setup, purge_trash, remove,
-    run_setup, spawn_detached, sweep_trash, switch,
+    grow_enabled, init, kept_originals, lower_background_priority, migrate, plan_grow, plan_setup,
+    purge_trash, purge_trash_background, remove, run_setup, spawn_detached, sweep_trash, switch,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -582,21 +582,47 @@ fn run_remove(cwd: &Path, args: Vec<String>) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Keeps at most one representative trash path per parent directory so a
+/// removal with accumulated leftovers spawns one background worker per parent
+/// instead of one per trash directory.
+fn dedup_purge_targets(targets: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen_parents = std::collections::HashSet::new();
+    let mut unique = Vec::new();
+    for trash in targets {
+        let parent_key = trash
+            .parent()
+            .map(|parent| std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+        if let Some(key) = parent_key
+            && !seen_parents.insert(key)
+        {
+            continue;
+        }
+        unique.push(trash);
+    }
+    unique
+}
+
 /// Deletes what a removal moved aside, with any earlier leftovers: in the
-/// foreground with `wait`, otherwise in a detached process.
+/// foreground with `wait`, otherwise in at most one detached worker per parent
+/// directory (which drains all leftovers in that directory serially at low
+/// priority).
 fn purge_removed(cwd: &Path, trash: Option<PathBuf>, wait: bool) -> Result<(), String> {
     let mut leftovers = sweep_trash(cwd);
     if let Some(trash) = trash {
         leftovers.retain(|path| path != &trash);
-        leftovers.push(trash);
+        leftovers.insert(0, trash);
     }
-    for trash in leftovers {
-        if wait {
+    if wait {
+        for trash in leftovers {
             let report = purge_trash(&trash).map_err(|err| err.to_string())?;
             for failure in report.failures.iter().take(5) {
                 eprintln!("multibox: warning: could not delete {failure}");
             }
-        } else if let Err(err) = spawn_purge(&trash) {
+        }
+        return Ok(());
+    }
+    for trash in dedup_purge_targets(leftovers) {
+        if let Err(err) = spawn_purge(&trash) {
             eprintln!(
                 "multibox: warning: {} needs deleting by hand: {err}",
                 trash.display()
@@ -1064,7 +1090,8 @@ fn run() -> Result<ExitCode, String> {
         "ui" => run_ui(&cwd, args),
         "__purge" => {
             let trash = args.first().ok_or("__purge needs a path")?;
-            purge_trash(Path::new(trash)).map_err(|err| err.to_string())?;
+            lower_background_priority();
+            purge_trash_background(Path::new(trash)).map_err(|err| err.to_string())?;
             Ok(ExitCode::SUCCESS)
         }
         "-h" | "--help" | "help" => {
@@ -1091,7 +1118,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::asks_for_help;
+    use super::{asks_for_help, dedup_purge_targets};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_owned()).collect()
@@ -1103,5 +1130,20 @@ mod tests {
         assert!(asks_for_help(&args(&["../wt", "-h"])));
         assert!(!asks_for_help(&args(&["../wt", "-b", "task"])));
         assert!(!asks_for_help(&args(&["../wt", "--", "-h"])));
+    }
+
+    #[test]
+    fn background_purge_targets_are_deduplicated_per_parent_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent_a = temp.path().join("a");
+        let parent_b = temp.path().join("b");
+        std::fs::create_dir(&parent_a).unwrap();
+        std::fs::create_dir(&parent_b).unwrap();
+
+        let a1 = parent_a.join(".multibox-trash-one-1");
+        let a2 = parent_a.join(".multibox-trash-two-2");
+        let b1 = parent_b.join(".multibox-trash-three-3");
+        let unique = dedup_purge_targets(vec![a1.clone(), a2, b1.clone()]);
+        assert_eq!(unique, vec![a1, b1]);
     }
 }

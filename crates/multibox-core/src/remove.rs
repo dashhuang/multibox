@@ -2,11 +2,22 @@ use crate::adapter;
 use crate::git::{self, Repo, worktrees};
 use crate::index::Index;
 use crate::{Error, Result};
-use std::fs;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const TRASH_PREFIX: &str = ".multibox-trash-";
+
+/// Background trash deletion runs while the user and foreground clones are
+/// active. On macOS APFS a volume-wide metadata lock serialises unlinks, so
+/// capping a background worker to 2 threads avoids starving VFS callers.
+#[cfg(target_os = "macos")]
+const BACKGROUND_PURGE_THREADS: usize = 2;
+#[cfg(not(target_os = "macos"))]
+const BACKGROUND_PURGE_THREADS: usize = 4;
 
 pub struct RemoveOptions {
     pub path: String,
@@ -174,20 +185,283 @@ pub fn remove(cwd: &Path, options: &RemoveOptions) -> Result<RemoveOutcome> {
 /// Deletes a directory created by [`remove`]. Any other path is refused, so a
 /// bad argument can never turn into deleting something else.
 pub fn purge_trash(path: &Path) -> Result<multibox_clone::PurgeReport> {
-    let Some(name) = path
-        .file_name()
+    purge_trash_with_threads(path, None)
+}
+
+fn validate_trash_name(path: &Path) -> Result<String> {
+    path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| name.starts_with(TRASH_PREFIX))
-    else {
-        return Err(Error::new(format!(
-            "refusing to purge {}: not a multibox trash directory",
-            path.display()
-        )));
-    };
+        .ok_or_else(|| {
+            Error::new(format!(
+                "refusing to purge {}: not a multibox trash directory",
+                path.display()
+            ))
+        })
+}
+
+fn purge_trash_with_threads(
+    path: &Path,
+    threads: Option<usize>,
+) -> Result<multibox_clone::PurgeReport> {
+    let name = validate_trash_name(path)?;
     let Some(claimed) = claim(path, &name)? else {
         return Ok(multibox_clone::PurgeReport::default());
     };
-    Ok(multibox_clone::purge(&claimed, None)?)
+    Ok(multibox_clone::purge(&claimed, threads)?)
+}
+
+/// Lowers the current process's CPU and disk I/O priority so a detached
+/// background `__purge` process yields to interactive work and foreground
+/// worktree clones. Only call this from a dedicated background worker process,
+/// never from an interactive CLI or UI process.
+pub fn lower_background_priority() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn setiopolicy_np(
+                iotype: libc::c_int,
+                scope: libc::c_int,
+                policy: libc::c_int,
+            ) -> libc::c_int;
+        }
+        const IOPOL_TYPE_DISK: libc::c_int = 0;
+        const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+        const IOPOL_THROTTLE: libc::c_int = 3;
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_MODE_BACKGROUND_BEGIN,
+            SetPriorityClass,
+        };
+        unsafe {
+            let process = GetCurrentProcess();
+            if SetPriorityClass(process, PROCESS_MODE_BACKGROUND_BEGIN) == 0 {
+                SetPriorityClass(process, BELOW_NORMAL_PRIORITY_CLASS);
+            }
+        }
+    }
+}
+
+/// Cross-process lock file held in the OS temp directory so lock files never
+/// clutter worktree parents and the kernel releases locks automatically if a
+/// worker crashes.
+struct LockFile {
+    _file: File,
+}
+
+impl LockFile {
+    #[cfg(unix)]
+    fn open(path: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    }
+
+    #[cfg(unix)]
+    fn try_acquire(path: &Path) -> io::Result<Option<Self>> {
+        use std::os::fd::AsRawFd;
+        let file = Self::open(path)?;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Some(Self { _file: file }));
+            }
+            let err = io::Error::last_os_error();
+            match err.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(None),
+                _ => return Err(err),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn acquire_blocking(path: &Path) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let file = Self::open(path)?;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn try_acquire(path: &Path) -> io::Result<Option<Self>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(path)
+        {
+            Ok(file) => Ok(Some(Self { _file: file })),
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(windows)]
+    fn acquire_blocking(path: &Path) -> io::Result<Self> {
+        loop {
+            if let Some(lock) = Self::try_acquire(path)? {
+                return Ok(lock);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+fn lock_file_path(kind: &str, key: &str) -> PathBuf {
+    let digest = Sha256::digest(key.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    // Scope lock names to the effective UID on Unix so users sharing /tmp on
+    // Linux never collide with each other's lock file permissions.
+    #[cfg(unix)]
+    let name = {
+        let uid = unsafe { libc::geteuid() };
+        format!("multibox-purge-{kind}-u{uid}-{hex}.lock")
+    };
+    #[cfg(not(unix))]
+    let name = format!("multibox-purge-{kind}-{hex}.lock");
+    std::env::temp_dir().join(name)
+}
+
+fn volume_key(parent: &Path) -> String {
+    multibox_clone::volume_at(parent)
+        .map(|volume| volume.root)
+        .unwrap_or_else(|_| "default".to_owned())
+}
+
+fn trash_base_name(name: &str) -> &str {
+    name.split_once(CLAIM_MARK).map_or(name, |(base, _)| base)
+}
+
+fn is_claimed_by_other_live_process(name: &str) -> bool {
+    let own = std::process::id();
+    let Some((_, owner)) = name.split_once(CLAIM_MARK) else {
+        return false;
+    };
+    matches!(owner.parse::<u32>(), Ok(pid) if pid != own && adapter::process_alive(pid))
+}
+
+fn list_claimable_trash(parent: &Path, attempted: &HashSet<String>) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(TRASH_PREFIX) {
+            continue;
+        }
+        if is_claimed_by_other_live_process(&name) {
+            continue;
+        }
+        let base = trash_base_name(&name).to_owned();
+        if attempted.contains(&base) {
+            continue;
+        }
+        found.push((base, entry.path()));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// Background worker drain routine for `git-multibox __purge <trash>`:
+///
+/// 1. Validates `<trash>` is a multibox trash path (refusing arbitrary paths).
+/// 2. Deduplicates per parent directory with a non-blocking lock: if another
+///    background worker is already draining this directory, exits immediately.
+/// 3. Serialises actual unlinks per volume with a blocking lock and drains all
+///    claimable trash directories in the parent one at a time using capped
+///    concurrency, double-checking after releasing the directory lock so newly
+///    renamed trash is never missed.
+///
+/// Callers running in a dedicated detached worker should also call
+/// [`lower_background_priority`] beforehand.
+pub fn purge_trash_background(path: &Path) -> Result<multibox_clone::PurgeReport> {
+    let _ = validate_trash_name(path)?;
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(multibox_clone::PurgeReport::default());
+    };
+    let canonical_parent = match fs::canonicalize(parent) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(multibox_clone::PurgeReport::default());
+        }
+        Err(_) => parent.to_path_buf(),
+    };
+
+    let dir_lock_path = lock_file_path("dir", &canonical_parent.to_string_lossy());
+    let vol_lock_path = lock_file_path("vol", &volume_key(&canonical_parent));
+    let mut total = multibox_clone::PurgeReport::default();
+    let mut attempted = HashSet::new();
+
+    loop {
+        let Some(dir_lock) = LockFile::try_acquire(&dir_lock_path)? else {
+            return Ok(total);
+        };
+        loop {
+            let pending = list_claimable_trash(&canonical_parent, &attempted);
+            if pending.is_empty() {
+                break;
+            }
+            for (base, entry) in pending {
+                attempted.insert(base);
+                let _vol_lock = LockFile::acquire_blocking(&vol_lock_path)?;
+                match purge_trash_with_threads(&entry, Some(BACKGROUND_PURGE_THREADS)) {
+                    Ok(report) => {
+                        total.files += report.files;
+                        total.dirs += report.dirs;
+                        total.failures.extend(report.failures);
+                    }
+                    Err(err) => {
+                        total.failures.push(format!("{}: {err}", entry.display()));
+                    }
+                }
+            }
+        }
+        drop(dir_lock);
+        if list_claimable_trash(&canonical_parent, &attempted).is_empty() {
+            return Ok(total);
+        }
+    }
 }
 
 const CLAIM_MARK: &str = "~purging-";
@@ -291,4 +565,99 @@ pub fn sweep_trash(cwd: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_trash(parent: &Path, name: &str) -> PathBuf {
+        let dir = parent.join(name);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/file.txt"), b"data").unwrap();
+        dir
+    }
+
+    #[test]
+    fn background_purge_refuses_non_trash_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let regular = temp.path().join("not-trash");
+        fs::create_dir(&regular).unwrap();
+        let err = purge_trash_background(&regular).unwrap_err();
+        assert!(err.to_string().contains("refusing to purge"), "{err}");
+        assert!(regular.exists());
+    }
+
+    #[test]
+    fn background_purge_drains_all_trash_in_parent_including_stale_claims() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path();
+        let first = make_trash(parent, ".multibox-trash-one-1");
+        let second = make_trash(parent, ".multibox-trash-two-2");
+        let stale = make_trash(parent, ".multibox-trash-three-3~purging-999999");
+        let keep = parent.join("active-worktree");
+        fs::create_dir(&keep).unwrap();
+
+        let report = purge_trash_background(&first).unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.files, 3);
+        assert!(!first.exists());
+        assert!(!second.exists());
+        assert!(!stale.exists());
+        assert!(keep.exists());
+
+        // Lock files live in temp_dir, never inside the worktree parent.
+        let entries: Vec<_> = fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, ["active-worktree"]);
+    }
+
+    #[test]
+    fn background_purge_exits_when_directory_lock_is_already_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let trash = make_trash(&canonical, ".multibox-trash-queued-1");
+        let lock_path = lock_file_path("dir", &canonical.to_string_lossy());
+
+        let held = LockFile::try_acquire(&lock_path)
+            .unwrap()
+            .expect("should acquire free directory lock");
+        let skipped = purge_trash_background(&trash).unwrap();
+        assert_eq!(skipped.files, 0);
+        assert!(trash.exists(), "locked worker must not run concurrently");
+
+        drop(held);
+        let drained = purge_trash_background(&trash).unwrap();
+        assert!(drained.failures.is_empty(), "{:?}", drained.failures);
+        assert_eq!(drained.files, 1);
+        assert!(!trash.exists());
+    }
+
+    #[test]
+    fn background_purge_waits_for_volume_lock_before_unlinking() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let trash = make_trash(&canonical, ".multibox-trash-vol-1");
+        let vol_lock_path = lock_file_path("vol", &volume_key(&canonical));
+
+        let held = LockFile::acquire_blocking(&vol_lock_path).unwrap();
+        let worker_trash = trash.clone();
+        let worker = std::thread::spawn(move || purge_trash_background(&worker_trash));
+
+        // While the volume lock is held, the worker must wait instead of deleting.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            trash.exists(),
+            "worker must wait on volume lock before deleting"
+        );
+
+        drop(held);
+        let report = worker.join().unwrap().unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.files, 1);
+        assert!(!trash.exists());
+    }
 }

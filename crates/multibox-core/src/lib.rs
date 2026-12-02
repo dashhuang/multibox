@@ -36,7 +36,10 @@ pub use migrate::{
 pub use multibox_clone::{Capability, Progress, Report, Strategy, Volume};
 pub use plan::{Plan, PlanSummary, build_plan};
 pub use record::Record;
-pub use remove::{RemoveOptions, RemoveOutcome, purge_trash, remove, spawn_detached, sweep_trash};
+pub use remove::{
+    RemoveOptions, RemoveOutcome, lower_background_priority, purge_trash, purge_trash_background,
+    remove, spawn_detached, sweep_trash,
+};
 pub use rules::Rules;
 pub use setup::{Mount, SetupOptions, SetupPlan, plan_setup, render_script, run_setup};
 
