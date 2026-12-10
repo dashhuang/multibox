@@ -30,6 +30,11 @@ pub struct Plan {
     /// Planning-time notices (for example caches left behind across major
     /// engine versions).
     pub warnings: Vec<String>,
+    /// For every carried cache, the entries of the source's ignored listing
+    /// that hold it, without a trailing `/`; one list per distinct set. A path
+    /// may sit in several, as git lists both a directory whose contents are
+    /// all ignored and an ignored directory inside it.
+    pub(crate) carried_root_groups: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -91,6 +96,66 @@ fn diff_tracked_paths(worktree: &Path, source_head: &str, target_commit: &str) -
         .filter(|path| !path.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// Groups the carried paths of `manifest` by the `roots` they lie in; see
+/// [`Plan::carried_root_groups`]. Tracked files are not carried: whatever the
+/// new worktree's branch does not track, `git reset --hard` removes.
+fn carried_root_groups(roots: &[String], manifest: &Manifest) -> Vec<Vec<String>> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let roots: HashSet<&str> = roots
+        .iter()
+        .map(|root| root.trim_end_matches('/'))
+        .collect();
+    let mut groups: HashSet<Vec<&str>> = HashSet::new();
+    let mut visit = |rel: &str| {
+        let mut holding = Vec::new();
+        let mut path = rel;
+        loop {
+            if let Some(root) = roots.get(path) {
+                holding.push(*root);
+            }
+            match path.rsplit_once('/') {
+                Some((parent, _)) => path = parent,
+                None => break,
+            }
+        }
+        // Everything found by walking a root lies in one. A path in none is
+        // tracked, such as a link git checked out as a plain file because
+        // the volume has no links: `git reset --hard` deals with it.
+        if !holding.is_empty() {
+            groups.insert(holding);
+        }
+    };
+    for file in &manifest.files {
+        // Files found on disk come from walking a root. Listed ones are
+        // tracked, the local configuration, or ignored files that are roots
+        // themselves.
+        if file.modified.is_some() || roots.contains(file.rel.as_str()) {
+            visit(&file.rel);
+        }
+    }
+    for link in &manifest.links {
+        if roots.contains(link.rel.as_str())
+            || link
+                .rel
+                .match_indices('/')
+                .any(|(at, _)| roots.contains(&link.rel[..at]))
+        {
+            visit(&link.rel);
+        }
+    }
+    for dir in &manifest.whole_dirs {
+        visit(dir);
+    }
+    let mut groups: Vec<Vec<String>> = groups
+        .into_iter()
+        .map(|group| group.into_iter().map(str::to_owned).collect())
+        .collect();
+    groups.sort();
+    groups
 }
 
 /// Lists every file a new worktree should get from `source`, without writing.
@@ -186,6 +251,7 @@ pub(crate) fn build_plan_for_target(
 
     let mut trees = Vec::new();
     let mut refused = Vec::new();
+    let mut carried_roots = Vec::new();
     if carry {
         for entry in ignored_entries(&repo.worktree)? {
             if let Some(dir) = entry.strip_suffix('/') {
@@ -196,9 +262,11 @@ pub(crate) fn build_plan_for_target(
                     != multibox_clone::Decision::Exclude
                 {
                     trees.push(dir.to_owned());
+                    carried_roots.push(entry);
                 }
             } else if rules.includes(&entry, false) {
                 let size = fs::metadata(repo.worktree.join(&entry)).map_or(0, |meta| meta.len());
+                carried_roots.push(entry.clone());
                 files.push((entry, size));
             }
         }
@@ -225,6 +293,8 @@ pub(crate) fn build_plan_for_target(
         },
     )
     .map_err(|err| Error::new(format!("cannot scan {}: {err}", repo.worktree.display())))?;
+
+    let carried_root_groups = carried_root_groups(&carried_roots, &manifest);
 
     // Tracked files are edited, so only caches are ever shared.
     let (mut shared_files, mut shared_bytes) = (0, 0);
@@ -259,5 +329,79 @@ pub(crate) fn build_plan_for_target(
         config,
         skipped_tracked,
         warnings,
+        carried_root_groups,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use multibox_clone::{FileEntry, LinkEntry};
+    use std::time::SystemTime;
+
+    fn file(rel: &str, found: bool) -> FileEntry {
+        FileEntry {
+            rel: rel.to_owned(),
+            size: 1,
+            modified: found.then(SystemTime::now),
+            shared: false,
+        }
+    }
+
+    #[test]
+    fn groups_carried_paths_by_the_roots_that_hold_them() {
+        let roots: Vec<String> = [
+            "client/Library/",
+            "sub/",
+            "sub/Deep/",
+            "a.csproj",
+            "unused/",
+        ]
+        .iter()
+        .map(|root| (*root).to_owned())
+        .collect();
+        let manifest = Manifest {
+            files: vec![
+                file("client/Assets/tracked.txt", false),
+                file("client/Library/ArtifactDB", true),
+                file("client/Library/Artifacts/ab/abcd", true),
+                file("sub/Deep/x.bin", true),
+                file("a.csproj", false),
+                file("docs/link-as-file", true),
+                file(".multibox.toml", false),
+            ],
+            links: vec![
+                LinkEntry {
+                    rel: "tracked-link".to_owned(),
+                },
+                // A tracked link checked out as a file, found on disk.
+                LinkEntry {
+                    rel: "docs/link-as-file".to_owned(),
+                },
+                LinkEntry {
+                    rel: "client/Library/link".to_owned(),
+                },
+            ],
+            whole_dirs: vec!["client/Library/Artifacts".to_owned()],
+            ..Manifest::default()
+        };
+        assert_eq!(
+            carried_root_groups(&roots, &manifest),
+            vec![
+                vec!["a.csproj".to_owned()],
+                vec!["client/Library".to_owned()],
+                vec!["sub/Deep".to_owned(), "sub".to_owned()],
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_carried_means_no_groups() {
+        let manifest = Manifest {
+            files: vec![file("client/Assets/tracked.txt", false)],
+            ..Manifest::default()
+        };
+        assert!(carried_root_groups(&[], &manifest).is_empty());
+        assert!(carried_root_groups(&["client/Library/".to_owned()], &manifest).is_empty());
+    }
 }

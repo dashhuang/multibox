@@ -137,7 +137,9 @@ impl Index {
                 return Err(Error::unsupported("sparse index"));
             }
 
-            let name: Vec<u8>;
+            // One allocation per path: version 4 builds it in `previous`,
+            // which the next entry's prefix is taken from.
+            let name: &[u8];
             if version == 4 {
                 let strip = varint(&data, &mut cursor)?;
                 let end = nul_terminated(&data, cursor)?;
@@ -145,19 +147,19 @@ impl Index {
                     .len()
                     .checked_sub(strip)
                     .ok_or_else(|| Error::new("index path prefix is invalid"))?;
-                let mut full = previous[..keep].to_vec();
-                full.extend_from_slice(&data[cursor..end]);
-                name = full;
+                previous.truncate(keep);
+                previous.extend_from_slice(&data[cursor..end]);
+                name = &previous;
                 offset = end + 1;
             } else {
                 let end = nul_terminated(&data, cursor)?;
-                name = data[cursor..end].to_vec();
+                name = &data[cursor..end];
                 let length = end - start;
                 offset = start + (length + 8) / 8 * 8;
             }
-            let path = String::from_utf8(name.clone())
-                .map_err(|_| Error::unsupported("non-UTF-8 path in index"))?;
-            previous = name;
+            let path = std::str::from_utf8(name)
+                .map_err(|_| Error::unsupported("non-UTF-8 path in index"))?
+                .to_owned();
             entries.push(Entry {
                 offset: start,
                 path,

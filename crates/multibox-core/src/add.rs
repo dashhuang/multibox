@@ -1,7 +1,9 @@
 use crate::adapter;
 use crate::config::{CONFIG_FILE, Config};
+use crate::foreground::ForegroundLease;
 use crate::git::{self, Repo};
 use crate::index::{Index, Stat};
+use crate::lstat::{Lstat, time_parts};
 use crate::plan::{Plan, PlanSummary, build_plan_for_target};
 use crate::record::{self, Record};
 use crate::rules::Rules;
@@ -14,6 +16,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How files reach the new worktree.
@@ -63,6 +66,10 @@ pub struct AddOutcome {
     pub environment: Vec<(String, String)>,
     /// True when `.multibox.toml` turned Multibox off and git did everything.
     pub native: bool,
+    /// True when the new worktree had to be walked for carried caches its
+    /// branch does not ignore; false when its ignore rules already covered
+    /// everything carried.
+    pub scanned_for_unignored: bool,
 }
 
 const DATABASE_ATTEMPTS: usize = 3;
@@ -190,47 +197,6 @@ fn resolve_mode(mode: Mode) -> Strategy {
     }
 }
 
-fn time_parts(time: std::io::Result<SystemTime>) -> (u32, u32) {
-    time.ok()
-        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or((0, 0), |since| {
-            (since.as_secs() as u32, since.subsec_nanos())
-        })
-}
-
-/// The stat data git would compute for this file.
-#[cfg(unix)]
-fn stat_of(meta: &fs::Metadata) -> Stat {
-    use std::os::unix::fs::MetadataExt;
-    Stat {
-        ctime_sec: meta.ctime() as u32,
-        ctime_nsec: meta.ctime_nsec() as u32,
-        mtime_sec: meta.mtime() as u32,
-        mtime_nsec: meta.mtime_nsec() as u32,
-        dev: meta.dev() as u32,
-        ino: meta.ino() as u32,
-        uid: meta.uid(),
-        gid: meta.gid(),
-        size: meta.size() as u32,
-    }
-}
-
-/// The stat data git would compute for this file. Git for Windows stores zero
-/// for dev, ino, uid and gid, and the creation time as ctime.
-#[cfg(windows)]
-fn stat_of(meta: &fs::Metadata) -> Stat {
-    let (ctime_sec, ctime_nsec) = time_parts(meta.created());
-    let (mtime_sec, mtime_nsec) = time_parts(meta.modified());
-    Stat {
-        ctime_sec,
-        ctime_nsec,
-        mtime_sec,
-        mtime_nsec,
-        size: meta.len() as u32,
-        ..Stat::default()
-    }
-}
-
 /// Whether the source file is certainly what the index says it is. Git builds
 /// differ on nanosecond support, so a recorded zero is not a mismatch. A file
 /// no older than the index itself is "racy": its stat data proves nothing.
@@ -262,6 +228,42 @@ pub(crate) fn refresh_stat(index: &mut Index, source: &Path, index_path: &Path, 
     refresh_stat_skipping(index, source, index_path, worktree, &HashSet::new(), None);
 }
 
+/// Index entries a stat worker claims at a time. Large enough that a worker
+/// stays in the same directories for a while, small enough to share the work
+/// out evenly when some parts of the tree are slower than others.
+const STAT_BATCH: usize = 4096;
+
+/// What `refresh_stat` writes for entry `at`, if anything.
+fn refreshed(
+    index: &Index,
+    at: usize,
+    skip: &HashSet<String>,
+    index_time: (u32, u32),
+    source: &mut Lstat,
+    clone: &mut Lstat,
+) -> Option<Stat> {
+    let entry = &index.entries[at];
+    if !skip.is_empty() && skip.contains(entry.path.as_str()) {
+        // Not cloned; clear cached stat so `git reset --hard` always checks
+        // out or removes the target version.
+        return Some(Stat::default());
+    }
+    // Neither is cloned: a submodule is checked out by git, a skip-worktree
+    // entry is not on disk at all. Leaving their stat data alone is always
+    // safe; git checks them itself.
+    if entry.skip_worktree || entry.is_gitlink() {
+        return None;
+    }
+    let recorded = index.stat(at).ok()?;
+    // The source is looked at after the clone was made: a file changed since
+    // then no longer matches and keeps its stale entry.
+    let original = source.stat(&entry.path)?;
+    if !clean_in_source(&recorded, &original, index_time) {
+        return None;
+    }
+    clone.stat(&entry.path)
+}
+
 fn refresh_stat_skipping(
     index: &mut Index,
     source: &Path,
@@ -279,28 +281,30 @@ fn refresh_stat_skipping(
     let threads = match requested_threads {
         Some(n) => multibox_clone::thread_count(Some(n)),
         None => multibox_clone::thread_count(None).min(16),
-    };
-    let chunk = (entries / threads).max(1);
+    }
+    .min(entries.div_ceil(STAT_BATCH))
+    .max(1);
+    let cursor = AtomicUsize::new(0);
     let updates: Vec<(usize, Stat)> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..entries)
-            .step_by(chunk)
-            .map(|start| {
-                scope.spawn(move || {
-                    (start..(start + chunk).min(entries))
-                        .filter_map(|at| {
-                            let path = &shared.entries[at].path;
-                            if skip.contains(path.as_str()) {
-                                // Not cloned; clear cached stat so `git reset --hard`
-                                // always checks out or removes the target version.
-                                return Some((at, Stat::default()));
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut original = Lstat::new(source);
+                    let mut clone = Lstat::new(worktree);
+                    let mut found = Vec::new();
+                    loop {
+                        let start = cursor.fetch_add(STAT_BATCH, Ordering::Relaxed);
+                        if start >= entries {
+                            return found;
+                        }
+                        for at in start..(start + STAT_BATCH).min(entries) {
+                            if let Some(stat) =
+                                refreshed(shared, at, skip, index_time, &mut original, &mut clone)
+                            {
+                                found.push((at, stat));
                             }
-                            let original = fs::symlink_metadata(source.join(path)).ok()?;
-                            let clone = fs::symlink_metadata(worktree.join(path)).ok()?;
-                            let recorded = shared.stat(at).ok()?;
-                            clean_in_source(&recorded, &stat_of(&original), index_time)
-                                .then(|| (at, stat_of(&clone)))
-                        })
-                        .collect::<Vec<_>>()
+                        }
+                    }
                 })
             })
             .collect();
@@ -466,6 +470,57 @@ fn run_post_checkout(new: &Repo, observer: &dyn Observer) {
     }
 }
 
+/// Whether the new worktree's own ignore rules cover everything carried, so
+/// that [`drop_unignored`] would find nothing and its walk can be skipped.
+///
+/// Every carried path lies in an entry of the source's ignored listing; the
+/// plan groups the entries holding each path. When git ignores a directory, it
+/// ignores all below it: no deeper pattern can bring a file back, and listing
+/// untracked files never descends into it. So if `git check-ignore`, asked in
+/// the new worktree with its checked-out `.gitignore` files, the shared
+/// exclude files and its own configuration, confirms one entry of every group,
+/// nothing carried can be untracked there.
+///
+/// Whatever differs between the source and the branch shows up here: a nested
+/// `.gitignore` the branch lacks, or an uncommitted edit in the source, leaves
+/// an entry unconfirmed. So does a directory git listed only because all of
+/// its contents are ignored, which may rest on a `.gitignore` inside it. Any
+/// group without a confirmed entry, or git failing, answers no and the walk
+/// runs as before.
+fn carried_caches_ignored(new: &Repo, groups: &[Vec<String>]) -> bool {
+    if groups.is_empty() {
+        return true;
+    }
+    let mut roots: Vec<&str> = groups.iter().flatten().map(String::as_str).collect();
+    roots.sort_unstable();
+    roots.dedup();
+    let mut input = Vec::new();
+    for root in &roots {
+        // "./" keeps a name starting with ':' from reading as pathspec magic.
+        // No trailing '/': given one, check-ignore matches the directory
+        // against the .gitignore inside it.
+        input.extend_from_slice(b"./");
+        input.extend_from_slice(root.as_bytes());
+        input.push(0);
+    }
+    // Exit code 1 means "none ignored", which is an answer, not a failure.
+    let Ok(listed) = git::output_with_input(
+        &new.worktree,
+        &["check-ignore", "--no-index", "-z", "--stdin"],
+        input,
+        &[1],
+    ) else {
+        return false;
+    };
+    let ignored: HashSet<&str> = listed
+        .split('\0')
+        .filter_map(|path| path.strip_prefix("./"))
+        .collect();
+    groups
+        .iter()
+        .all(|group| group.iter().any(|root| ignored.contains(root.as_str())))
+}
+
 /// Removes carried caches that the checked-out commit does not ignore.
 ///
 /// The plan picks caches by the source's `.gitignore` files. When the commit
@@ -609,6 +664,7 @@ fn add_natively(
         warnings,
         environment: Vec::new(),
         native: true,
+        scanned_for_unignored: false,
     })
 }
 
@@ -742,6 +798,8 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
     if !config.enabled {
         return add_natively(cwd, options, target, capability, &config);
     }
+    // Background trash deletion on these volumes waits until this returns.
+    let _lease = (!options.dry_run).then(|| ForegroundLease::acquire(&[&source, &target]));
     let strategy = resolve_mode(options.mode);
     let frugal = !capability.reflink || strategy == Strategy::Copy;
     // Where clones are free there is nothing to gain from sharing a file, and
@@ -820,6 +878,7 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
             report: None,
             warnings,
             native: false,
+            scanned_for_unignored: false,
         });
     }
     if !capability.reflink {
@@ -837,6 +896,7 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
     git::run(cwd, &git_args)?;
 
     let hook_needed = plan.index.is_some();
+    let mut scanned_for_unignored = false;
     let result = (|| -> Result<(Repo, Report)> {
         let new = Repo::discover(&target)?;
         let quiet = Options {
@@ -879,8 +939,9 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
             ));
         }
         // Only now does the worktree hold the checked-out commit's own .gitignore files.
-        if options.carry {
+        if options.carry && !carried_caches_ignored(&new, &plan.carried_root_groups) {
             drop_unignored(&new, options.threads, &mut warnings);
+            scanned_for_unignored = true;
         }
         warnings.extend(
             plan.projects
@@ -928,6 +989,7 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
                 report: Some(report),
                 warnings,
                 native: false,
+                scanned_for_unignored,
             })
         }
         Err(err) => {
@@ -1014,6 +1076,88 @@ mod tests {
         let recorded = stat((100, 5), 10);
         assert!(!clean_in_source(&recorded, &stat((100, 5), 10), (100, 5)));
         assert!(!clean_in_source(&recorded, &stat((100, 5), 10), (100, 4)));
+    }
+
+    fn repo_with(gitignore: &str, files: &[&str]) -> (tempfile::TempDir, Repo) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git::quiet(root, &["init", "-q"]).unwrap();
+        fs::write(root.join(".gitignore"), gitignore).unwrap();
+        for rel in files {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, rel.as_bytes()).unwrap();
+        }
+        let repo = Repo::discover(root).unwrap();
+        (temp, repo)
+    }
+
+    fn groups(lists: &[&[&str]]) -> Vec<Vec<String>> {
+        lists
+            .iter()
+            .map(|group| group.iter().map(|root| (*root).to_owned()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn carried_roots_the_worktree_ignores_need_no_walk() {
+        let (_temp, repo) = repo_with(
+            "Library/\n/Top/\nsub/Deep/\n*.csproj\n",
+            &[
+                "Library/a/b",
+                "Top/x",
+                "sub/Deep/y",
+                "Game.csproj",
+                ":odd/z",
+            ],
+        );
+        assert!(carried_caches_ignored(&repo, &[]));
+        assert!(carried_caches_ignored(
+            &repo,
+            &groups(&[
+                &["Library"],
+                &["Top"],
+                &["sub/Deep", "sub"],
+                &["Game.csproj"]
+            ])
+        ));
+        // One confirmed entry per group is enough.
+        assert!(carried_caches_ignored(
+            &repo,
+            &groups(&[&["sub/Deep", "sub"]])
+        ));
+    }
+
+    #[test]
+    fn a_carried_root_the_worktree_does_not_ignore_needs_the_walk() {
+        let (_temp, repo) = repo_with("Library/\n", &["Library/a", "Local/b", ":odd/c"]);
+        assert!(!carried_caches_ignored(
+            &repo,
+            &groups(&[&["Library"], &["Local"]])
+        ));
+        // A name git would read as pathspec magic is still asked about plainly.
+        assert!(!carried_caches_ignored(&repo, &groups(&[&[":odd"]])));
+        // An empty group can never be confirmed.
+        assert!(!carried_caches_ignored(&repo, &groups(&[&[]])));
+    }
+
+    /// Asked about `dir/`, check-ignore matches it against `dir/.gitignore`,
+    /// which here would hide that `keep.txt` is not ignored.
+    #[test]
+    fn a_directory_is_not_confirmed_by_its_own_gitignore() {
+        let (_temp, repo) = repo_with("", &["generated/out.bin", "generated/keep.txt"]);
+        fs::write(repo.worktree.join("generated/.gitignore"), "*\n!keep.txt\n").unwrap();
+        assert!(!carried_caches_ignored(&repo, &groups(&[&["generated"]])));
+    }
+
+    #[test]
+    fn git_failing_means_the_walk_runs() {
+        let (temp, repo) = repo_with("Library/\n", &["Library/a"]);
+        let gone = Repo {
+            worktree: temp.path().join("gone"),
+            ..repo
+        };
+        assert!(!carried_caches_ignored(&gone, &groups(&[&["Library"]])));
     }
 
     #[test]

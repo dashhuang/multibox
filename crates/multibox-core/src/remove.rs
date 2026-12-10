@@ -1,10 +1,12 @@
 use crate::adapter;
+use crate::foreground::{PurgeGate, lock_file_path, volume_key};
 use crate::git::{self, Repo, worktrees};
 use crate::index::Index;
 use crate::{Error, Result};
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+#[cfg(windows)]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -185,7 +187,7 @@ pub fn remove(cwd: &Path, options: &RemoveOptions) -> Result<RemoveOutcome> {
 /// Deletes a directory created by [`remove`]. Any other path is refused, so a
 /// bad argument can never turn into deleting something else.
 pub fn purge_trash(path: &Path) -> Result<multibox_clone::PurgeReport> {
-    purge_trash_with_threads(path, None)
+    purge_trash_with_threads(path, None, None)
 }
 
 fn validate_trash_name(path: &Path) -> Result<String> {
@@ -203,12 +205,16 @@ fn validate_trash_name(path: &Path) -> Result<String> {
 fn purge_trash_with_threads(
     path: &Path,
     threads: Option<usize>,
+    gate: Option<&PurgeGate>,
 ) -> Result<multibox_clone::PurgeReport> {
     let name = validate_trash_name(path)?;
     let Some(claimed) = claim(path, &name)? else {
         return Ok(multibox_clone::PurgeReport::default());
     };
-    Ok(multibox_clone::purge(&claimed, threads)?)
+    Ok(match gate {
+        Some(gate) => multibox_clone::purge_paced(&claimed, threads, &|| gate.pause_while_busy())?,
+        None => multibox_clone::purge(&claimed, threads)?,
+    })
 }
 
 /// Lowers the current process's CPU and disk I/O priority so a detached
@@ -264,12 +270,7 @@ struct LockFile {
 impl LockFile {
     #[cfg(unix)]
     fn open(path: &Path) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
+        crate::foreground::open_lock(path)
     }
 
     #[cfg(unix)]
@@ -343,31 +344,6 @@ impl LockFile {
     }
 }
 
-fn lock_file_path(kind: &str, key: &str) -> PathBuf {
-    let digest = Sha256::digest(key.as_bytes());
-    let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    // Scope lock names to the effective UID on Unix so users sharing /tmp on
-    // Linux never collide with each other's lock file permissions.
-    #[cfg(unix)]
-    let name = {
-        let uid = unsafe { libc::geteuid() };
-        format!("multibox-purge-{kind}-u{uid}-{hex}.lock")
-    };
-    #[cfg(not(unix))]
-    let name = format!("multibox-purge-{kind}-{hex}.lock");
-    std::env::temp_dir().join(name)
-}
-
-fn volume_key(parent: &Path) -> String {
-    multibox_clone::volume_at(parent)
-        .map(|volume| volume.root)
-        .unwrap_or_else(|_| "default".to_owned())
-}
-
 fn trash_base_name(name: &str) -> &str {
     name.split_once(CLAIM_MARK).map_or(name, |(base, _)| base)
 }
@@ -413,6 +389,9 @@ fn list_claimable_trash(parent: &Path, attempted: &HashSet<String>) -> Vec<(Stri
 ///    concurrency, double-checking after releasing the directory lock so newly
 ///    renamed trash is never missed.
 ///
+/// Between batches the worker steps aside while a foreground `add` runs on
+/// the same volume; see [`crate::foreground`].
+///
 /// Callers running in a dedicated detached worker should also call
 /// [`lower_background_priority`] beforehand.
 pub fn purge_trash_background(path: &Path) -> Result<multibox_clone::PurgeReport> {
@@ -430,6 +409,7 @@ pub fn purge_trash_background(path: &Path) -> Result<multibox_clone::PurgeReport
 
     let dir_lock_path = lock_file_path("dir", &canonical_parent.to_string_lossy());
     let vol_lock_path = lock_file_path("vol", &volume_key(&canonical_parent));
+    let gate = PurgeGate::for_volume_of(&canonical_parent);
     let mut total = multibox_clone::PurgeReport::default();
     let mut attempted = HashSet::new();
 
@@ -445,7 +425,9 @@ pub fn purge_trash_background(path: &Path) -> Result<multibox_clone::PurgeReport
             for (base, entry) in pending {
                 attempted.insert(base);
                 let _vol_lock = LockFile::acquire_blocking(&vol_lock_path)?;
-                match purge_trash_with_threads(&entry, Some(BACKGROUND_PURGE_THREADS)) {
+                gate.wait_while_busy();
+                match purge_trash_with_threads(&entry, Some(BACKGROUND_PURGE_THREADS), Some(&gate))
+                {
                     Ok(report) => {
                         total.files += report.files;
                         total.dirs += report.dirs;
@@ -633,6 +615,37 @@ mod tests {
         let drained = purge_trash_background(&trash).unwrap();
         assert!(drained.failures.is_empty(), "{:?}", drained.failures);
         assert_eq!(drained.files, 1);
+        assert!(!trash.exists());
+    }
+
+    #[test]
+    fn background_purge_steps_aside_while_a_worktree_is_being_added() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let trash = make_trash(&canonical, ".multibox-trash-yield-1");
+        let lease = crate::foreground::ForegroundLease::acquire(&[&canonical]);
+
+        let worker_trash = trash.clone();
+        let worker = std::thread::spawn(move || purge_trash_background(&worker_trash));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(trash.exists(), "must not delete while an add runs");
+        assert!(!worker.is_finished());
+
+        drop(lease);
+        let report = worker.join().unwrap().unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.files, 1);
+        assert!(!trash.exists());
+    }
+
+    #[test]
+    fn waiting_removal_never_steps_aside() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let trash = make_trash(&canonical, ".multibox-trash-wait-1");
+        let _lease = crate::foreground::ForegroundLease::acquire(&[&canonical]);
+        let report = purge_trash(&trash).unwrap();
+        assert_eq!(report.files, 1);
         assert!(!trash.exists());
     }
 

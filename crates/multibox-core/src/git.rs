@@ -29,6 +29,42 @@ pub fn output<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<String> {
     }
 }
 
+/// Runs git in `dir` with `input` on its stdin and returns its stdout. Exit
+/// codes listed in `accepted` count as success, for commands such as
+/// `check-ignore` that report an answer through them.
+pub(crate) fn output_with_input<S: AsRef<OsStr>>(
+    dir: &Path,
+    args: &[S],
+    input: Vec<u8>,
+    accepted: &[i32],
+) -> Result<String> {
+    use std::io::Write;
+    let mut child = command(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| Error::new(format!("cannot run git: {err}")))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    // Written from another thread: git may fill its stdout pipe before it has
+    // read all of its input.
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let result = child
+        .wait_with_output()
+        .map_err(|err| Error::new(format!("cannot run git: {err}")))?;
+    let written = writer.join().unwrap_or(Ok(()));
+    let code = result.status.code();
+    if result.status.success() || code.is_some_and(|code| accepted.contains(&code)) {
+        written.map_err(|err| Error::new(format!("cannot write to git: {err}")))?;
+        Ok(String::from_utf8_lossy(&result.stdout).into_owned())
+    } else {
+        let message = String::from_utf8_lossy(&result.stderr).trim().to_owned();
+        let message = message.strip_prefix("fatal: ").unwrap_or(&message);
+        Err(Error::new(message))
+    }
+}
+
 /// Runs git in `dir` with the caller's terminal attached.
 pub fn run<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<()> {
     let status = command(dir)

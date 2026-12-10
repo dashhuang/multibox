@@ -23,7 +23,7 @@ mod sync;
 mod sys;
 
 pub use exec::{Failure, Options, Progress, Report, Strategy, execute};
-pub use purge::{PurgeReport, purge};
+pub use purge::{PurgeReport, purge, purge_paced};
 pub use scan::{Decision, DirEntry, FileEntry, LinkEntry, Manifest, ScanRequest, TreeFilter, scan};
 pub use sync::{SyncReport, sync};
 #[cfg(windows)]

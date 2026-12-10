@@ -92,8 +92,22 @@ fn remove_dir_patiently(path: &Path) -> io::Result<()> {
 /// Deletes `root` and everything below it, in parallel. Links are removed, never
 /// followed, so a junction inside the tree cannot reach data outside it.
 pub fn purge(root: &Path, threads: Option<usize>) -> io::Result<PurgeReport> {
+    purge_paced(root, threads, &|| {})
+}
+
+/// Like [`purge`], calling `pace` before every entry it walks or removes. A
+/// background caller uses it to step aside: `pace` may block for as long as
+/// the work should wait. It is called from every worker thread.
+pub fn purge_paced(
+    root: &Path,
+    threads: Option<usize>,
+    pace: &(dyn Fn() + Sync),
+) -> io::Result<PurgeReport> {
     let threads = thread_count(threads);
-    let everything = |_: &str, _: bool| Decision::Include;
+    let everything = |_: &str, _: bool| {
+        pace();
+        Decision::Include
+    };
     let manifest = scan(
         root,
         &ScanRequest {
@@ -123,6 +137,7 @@ pub fn purge(root: &Path, threads: Option<usize>) -> io::Result<PurgeReport> {
                         return;
                     }
                     for rel in &leaves[start..(start + 64).min(leaves.len())] {
+                        pace();
                         let path = join(&root, rel);
                         if let Err(err) = tolerate_missing(remove_entry(&path)) {
                             failures.lock().unwrap().push(format!("{rel}: {err}"));
@@ -136,6 +151,7 @@ pub fn purge(root: &Path, threads: Option<usize>) -> io::Result<PurgeReport> {
     let mut dirs: Vec<&str> = manifest.dirs.iter().map(|dir| dir.rel.as_str()).collect();
     dirs.sort_unstable_by_key(|rel| std::cmp::Reverse(rel.len()));
     for rel in dirs.iter().copied().chain([""]) {
+        pace();
         let path = if rel.is_empty() {
             root.clone()
         } else {
@@ -183,6 +199,38 @@ mod tests {
         releaser.join().unwrap();
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn pacing_sees_every_entry_and_can_hold_the_work() {
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("trash");
+        for i in 0..50 {
+            let path = root.join(format!("d{}/f{i}", i % 5));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        }
+        let calls = AtomicUsize::new(0);
+        let held = AtomicBool::new(true);
+        let report = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                purge_paced(&root, Some(2), &|| {
+                    while held.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    calls.fetch_add(1, Ordering::SeqCst);
+                })
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(root.join("d0/f0").exists(), "held work must not start");
+            held.store(false, Ordering::SeqCst);
+            worker.join().unwrap().unwrap()
+        });
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert!(!root.exists());
+        // Walked: 5 directories and 50 files; removed: 50 files and 6 directories.
+        assert!(calls.load(Ordering::SeqCst) >= 50 + 50 + 6);
     }
 
     #[test]
