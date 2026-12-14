@@ -27,6 +27,15 @@ pub trait TreeFilter: Sync {
     fn includes_subtree(&self, _dir: &str) -> bool {
         false
     }
+
+    /// Whether an empty directory at `dir` (containing no included files or
+    /// links anywhere beneath it) should still be created in the destination.
+    /// Defaults to `true`; cache trees whose empty hash buckets carry no state
+    /// can return `false` to avoid creating and deleting tens of thousands of
+    /// empty directories.
+    fn keep_empty_dirs(&self, _dir: &str) -> bool {
+        true
+    }
 }
 
 impl<F: Fn(&str, bool) -> Decision + Sync> TreeFilter for F {
@@ -383,13 +392,6 @@ pub fn scan(src_root: &Path, req: &ScanRequest<'_>) -> io::Result<Manifest> {
             path = parent;
         }
     }
-    let unknown = parents
-        .into_iter()
-        .filter(|parent| !dirs.contains_key(parent))
-        .collect();
-    manifest.dirs = dirs.into_values().collect();
-    manifest.dirs.extend(stat_dirs(&root, unknown, threads));
-
     if !clean_dirs.is_empty() {
         // Explicit file/link requests must never be folded into a directory clone.
         for path in req
@@ -405,14 +407,15 @@ pub fn scan(src_root: &Path, req: &ScanRequest<'_>) -> io::Result<Manifest> {
                 cur = parent;
             }
         }
-        let dir_set: HashSet<&str> = manifest.dirs.iter().map(|dir| dir.rel.as_str()).collect();
         let mut candidates: Vec<String> = clean_dirs
             .keys()
-            .filter(|rel| dir_set.contains(rel.as_str()))
+            .filter(|rel| dirs.contains_key(rel.as_str()) || parents.contains(rel.as_str()))
             .cloned()
             .collect();
         // Propagate bottom-up so a directory is whole-cloneable only when every
-        // subdirectory beneath it is too.
+        // subdirectory beneath it is too. Run before pruning empty cache
+        // directories so an empty clean bucket does not block a parent's
+        // recursive directory clone.
         candidates.sort_unstable_by_key(|rel| {
             std::cmp::Reverse(rel.bytes().filter(|byte| *byte == b'/').count())
         });
@@ -424,9 +427,84 @@ pub fn scan(src_root: &Path, req: &ScanRequest<'_>) -> io::Result<Manifest> {
                 }
             }
         }
-        let mut whole_dirs: Vec<String> = whole.into_iter().collect();
+        let mut whole_dirs: Vec<String> = whole
+            .into_iter()
+            .filter(|rel| parents.contains(rel) || req.filter.keep_empty_dirs(rel))
+            .collect();
         whole_dirs.sort_unstable();
         manifest.whole_dirs = whole_dirs;
     }
+
+    dirs.retain(|rel, _| parents.contains(rel) || req.filter.keep_empty_dirs(rel));
+    let unknown = parents
+        .into_iter()
+        .filter(|parent| !dirs.contains_key(parent))
+        .collect();
+    manifest.dirs = dirs.into_values().collect();
+    manifest.dirs.extend(stat_dirs(&root, unknown, threads));
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PruneCacheFilter;
+
+    impl TreeFilter for PruneCacheFilter {
+        fn check(&self, _rel: &str, _is_dir: bool) -> Decision {
+            Decision::Include
+        }
+
+        fn includes_subtree(&self, dir: &str) -> bool {
+            dir == "cache" || dir.starts_with("cache/")
+        }
+
+        fn keep_empty_dirs(&self, dir: &str) -> bool {
+            dir != "cache" && !dir.starts_with("cache/")
+        }
+    }
+
+    #[test]
+    fn prunes_empty_cache_dirs_while_keeping_non_empty_and_non_cache_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("cache/00/nonempty")).unwrap();
+        fs::create_dir_all(root.join("cache/00/empty")).unwrap();
+        fs::create_dir_all(root.join("cache/01/deep/empty")).unwrap();
+        fs::create_dir_all(root.join("assets/empty_folder")).unwrap();
+        fs::write(root.join("cache/00/nonempty/a.bin"), "data").unwrap();
+        fs::write(root.join("assets/keep.txt"), "ok").unwrap();
+
+        let manifest = scan(
+            root,
+            &ScanRequest {
+                files: Vec::new(),
+                links: Vec::new(),
+                trees: vec!["cache".to_owned(), "assets".to_owned()],
+                filter: &PruneCacheFilter,
+                threads: Some(2),
+            },
+        )
+        .unwrap();
+
+        let dir_rels: HashSet<&str> = manifest.dirs.iter().map(|d| d.rel.as_str()).collect();
+        assert!(dir_rels.contains("cache"));
+        assert!(dir_rels.contains("cache/00"));
+        assert!(dir_rels.contains("cache/00/nonempty"));
+        assert!(!dir_rels.contains("cache/00/empty"));
+        assert!(!dir_rels.contains("cache/01"));
+        assert!(!dir_rels.contains("cache/01/deep"));
+        assert!(!dir_rels.contains("cache/01/deep/empty"));
+        assert!(dir_rels.contains("assets"));
+        assert!(dir_rels.contains("assets/empty_folder"));
+
+        // An empty clean subdir inside `cache` must not block whole-dir cloning
+        // of its non-empty parent, while the pruned empty subdirs themselves are
+        // omitted from `whole_dirs`.
+        assert!(manifest.whole_dirs.contains(&"cache".to_owned()));
+        assert!(manifest.whole_dirs.contains(&"cache/00".to_owned()));
+        assert!(!manifest.whole_dirs.contains(&"cache/00/empty".to_owned()));
+        assert!(!manifest.whole_dirs.contains(&"cache/01".to_owned()));
+    }
 }

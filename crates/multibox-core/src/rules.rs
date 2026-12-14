@@ -24,6 +24,8 @@ pub struct Rules {
     exempt: Vec<String>,
     /// Carried files to hard-link rather than copy.
     shared: Gitignore,
+    /// Cache trees whose empty directories carry no state and are omitted.
+    prune_empty: Gitignore,
     literal_prefixes: Vec<String>,
     matches_anywhere: bool,
     exclude_patterns: Vec<ExcludePattern>,
@@ -144,6 +146,7 @@ impl Rules {
             refused: build(refused)?,
             exempt: exempt.to_vec(),
             shared: build(&[])?,
+            prune_empty: build(&[])?,
             literal_prefixes,
             matches_anywhere,
             exclude_patterns,
@@ -219,6 +222,11 @@ impl Rules {
             .flat_map(|project| project.verified_files.iter().cloned())
             .collect();
         let mut rules = Rules::with_refusals(&lines, &refused, &exempt)?;
+        let prune_empty: Vec<String> = projects
+            .iter()
+            .flat_map(adapter::prune_empty_dirs)
+            .collect();
+        rules.prune_empty = build(&prune_empty)?;
         if share {
             let shared: Vec<String> = projects.iter().flat_map(adapter::write_once).collect();
             rules.shared = build(&shared)?;
@@ -307,6 +315,13 @@ impl TreeFilter for Rules {
             .exclude_patterns
             .iter()
             .any(|pattern| pattern.may_match_under(&dir_segs))
+    }
+
+    fn keep_empty_dirs(&self, dir: &str) -> bool {
+        !self
+            .prune_empty
+            .matched_path_or_any_parents(dir, true)
+            .is_ignore()
     }
 }
 
@@ -419,6 +434,27 @@ mod tests {
         // A `**` exclusion blocks subtrees under its prefix.
         let cargo = rules_from(&["/target/", "!/target/**/incremental/"]);
         assert!(!cargo.includes_subtree("target/debug"));
+    }
+
+    #[test]
+    fn unity_rules_prune_empty_dirs_only_inside_library() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project {
+            engine: "unity",
+            root: "client".to_owned(),
+            version: None,
+            local_packages: Vec::new(),
+            verified_files: Vec::new(),
+            cache_dirs: Vec::new(),
+            left_behind: Vec::new(),
+        };
+        let rules = Rules::load(temp.path(), &[project], false, false, &Config::default()).unwrap();
+        assert!(!rules.keep_empty_dirs("client/Library/BuildCache/00/deadbeef"));
+        assert!(!rules.keep_empty_dirs("client/Library/ShaderCache/00"));
+        assert!(rules.keep_empty_dirs("client/Assets/EmptyFolder"));
+        assert!(rules.keep_empty_dirs("client/Packages/EmptyFolder"));
+        assert!(rules.keep_empty_dirs("client/ProjectSettings/EmptyFolder"));
+        assert!(rules.keep_empty_dirs("other/Library/BuildCache/00"));
     }
 
     fn rules_from(lines: &[&str]) -> Rules {

@@ -6,11 +6,12 @@
 mod update;
 
 use multibox_core::{
-    AddOptions, CONFIG_FILE, Config, FinishOptions, FinishOutcome, InitOptions, InitOutcome, Level,
-    MigrateOptions, Mode, Mount, Observer, Progress, RemoveOptions, SetupOptions, adapter, add,
-    check_kept, delete_kept, diagnose, disk::size_text, disk_status, finish, git, grow,
-    grow_enabled, init, kept_originals, lower_background_priority, migrate, plan_grow, plan_setup,
-    purge_trash, purge_trash_background, remove, run_setup, spawn_detached, sweep_trash, switch,
+    AddOptions, CONFIG_FILE, Config, FinishOptions, FinishOutcome, Handover, InitOptions,
+    InitOutcome, Level, MigrateOptions, Mode, Mount, Observer, Progress, RemoveOptions,
+    SetupOptions, adapter, add, check_kept, delete_kept, diagnose, disk::size_text, disk_status,
+    finish, git, grow, grow_enabled, init, kept_originals, low_headroom_warning,
+    lower_background_priority, migrate, plan_grow, plan_setup, purge_trash, purge_trash_background,
+    remove, remove_handed_over, run_setup, spawn_detached, sweep_trash, switch,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -46,7 +47,10 @@ Multibox-specific options for add:
 Options for remove:
     --wait              delete in the foreground instead of in the background
     --json              print the result as JSON on stdout
-    Cindy runtime leases prevent removal even with --force.
+    A Cindy runtime lease prevents removal even with --force, unless the
+    session holding it runs the command inside that worktree, or the Cindy
+    process that wrote it has exited and stopped refreshing it. Past such a
+    lease the worktree is moved aside whole or left untouched.
 
 finish merges the worktree's branch into the branch checked out here, then
 removes the worktree and the merged branch. It stops before changing anything
@@ -324,6 +328,7 @@ fn run_disk(cwd: &Path, args: Vec<String>) -> Result<ExitCode, String> {
             "image": image,
             "room": status.room(),
             "can_grow": status.can_grow() && grow_enabled(),
+            "warning": low_headroom_warning(&status.volume),
             "kept": kept,
         });
         println!(
@@ -363,6 +368,9 @@ fn run_disk(cwd: &Path, args: Vec<String>) -> Result<ExitCode, String> {
                 gib(status.room())
             );
         }
+    }
+    if let Some(warning) = low_headroom_warning(volume) {
+        println!("  warning: {warning}");
     }
     for kept in &kept {
         println!(
@@ -551,10 +559,44 @@ fn spawn_purge(trash: &Path) -> std::io::Result<()> {
     spawn_detached(command)
 }
 
+/// Starts a detached copy of this program that finishes a removal once the
+/// command that asked for it, still running inside the worktree, has exited.
+fn spawn_handover(path: &Path, force: u8, handover: &Handover) -> std::io::Result<()> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg("__remove-after-exit")
+        .arg(force.to_string())
+        .arg(path)
+        .args(&handover.leases)
+        .current_dir(&handover.main);
+    spawn_detached(command)
+}
+
+fn run_remove_after_exit(cwd: &Path, args: Vec<String>) -> Result<ExitCode, String> {
+    let mut args = args.into_iter();
+    let force = args
+        .next()
+        .and_then(|force| force.parse().ok())
+        .ok_or("__remove-after-exit needs a --force count")?;
+    let path = args.next().ok_or("__remove-after-exit needs a worktree")?;
+    let options = RemoveOptions {
+        path,
+        force,
+        handed_over: args.map(PathBuf::from).collect(),
+        ..RemoveOptions::default()
+    };
+    let outcome = remove_handed_over(cwd, &options).map_err(|err| err.to_string())?;
+    if let Some(trash) = outcome.trash {
+        lower_background_priority();
+        purge_trash_background(&trash).map_err(|err| err.to_string())?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run_remove(cwd: &Path, args: Vec<String>) -> Result<ExitCode, String> {
     let mut options = RemoveOptions {
-        path: String::new(),
-        force: 0,
+        requested_from: Some(cwd.to_path_buf()),
+        ..RemoveOptions::default()
     };
     let (mut wait, mut json) = (false, false);
     for arg in args {
@@ -571,6 +613,28 @@ fn run_remove(cwd: &Path, args: Vec<String>) -> Result<ExitCode, String> {
         return Err("remove needs a <worktree>".to_owned());
     }
     let outcome = remove(cwd, &options).map_err(|err| err.to_string())?;
+    if let Some(handover) = &outcome.handover {
+        spawn_handover(&outcome.path, options.force, handover).map_err(|err| {
+            format!(
+                "nothing was removed: cannot finish removing {} after this command: {err}",
+                outcome.path.display()
+            )
+        })?;
+        if json {
+            let value = serde_json::json!({
+                "path": outcome.path,
+                "deferred": true,
+                "afterExit": true,
+            });
+            println!("{value}");
+        } else {
+            eprintln!(
+                "multibox: this command runs inside {}; it is removed in the background once the command exits",
+                outcome.path.display()
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if json {
         let value = serde_json::json!({
             "path": outcome.path,
@@ -578,7 +642,13 @@ fn run_remove(cwd: &Path, args: Vec<String>) -> Result<ExitCode, String> {
         });
         println!("{value}");
     }
-    purge_removed(cwd, outcome.trash, wait)?;
+    // Removing the directory it was run from moved this process out of it.
+    let base = if cwd.is_dir() {
+        cwd.to_path_buf()
+    } else {
+        real_directory(std::env::current_dir().map_err(|err| err.to_string())?)
+    };
+    purge_removed(&base, outcome.trash, wait)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1088,6 +1158,7 @@ fn run() -> Result<ExitCode, String> {
         "init" => run_init(&cwd, args),
         "migrate" => run_migrate(&cwd, args),
         "ui" => run_ui(&cwd, args),
+        "__remove-after-exit" => run_remove_after_exit(&cwd, args),
         "__purge" => {
             let trash = args.first().ok_or("__purge needs a path")?;
             lower_background_priority();

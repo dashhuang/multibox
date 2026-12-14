@@ -129,6 +129,7 @@ git multibox disk                           # 查看卷剩余空间、Dev Drive 
 - **隔离打开中的主编辑器**：
   - 在没有单独开编辑器的 Unity 工作区里，直接执行工具命令可能会回落到开着的主编辑器。执行 `eval "$(git multibox env)"` 设置隔离环境变量，或显式传 `--project-path`。
   - `remove` 和 `finish` 在目标工作区正被编辑器打开时会自动拒绝（`remove -f` 可强制移除）。
+  - Cindy 会话正在用的工作区不能删除或合并，`-f` 也不行；但会话做完后可以在自己的工作区里直接 `git multibox remove .` 删掉它（Windows 上在命令结束后立即由后台完成）。Cindy 已退出、超过两次心跳没刷新的占用记录不再拦截。
 - **`add` 扩展选项**（同时兼容全部 `git worktree add` 参数）：
   - `--from <worktree>`：指定从某个已有工作区克隆，而非当前工作区。
   - `--no-cache`：不携带忽略的缓存目录。

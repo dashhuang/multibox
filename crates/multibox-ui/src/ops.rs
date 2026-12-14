@@ -43,6 +43,7 @@ pub fn remove(main: &Path, path: &Path, force: bool, locked: bool) -> Result<Str
         &RemoveOptions {
             path: text(path),
             force,
+            ..RemoveOptions::default()
         },
     )
     .map_err(|err| err.to_string())?;

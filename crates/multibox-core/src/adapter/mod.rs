@@ -91,6 +91,13 @@ pub trait Adapter: Sync {
     fn reflink_only(&self, _project: &Project) -> Vec<String> {
         Vec::new()
     }
+    /// Carried cache trees whose empty directories carry no state and can be
+    /// omitted when cloning (for example Unity's `Library/`, where
+    /// `BuildCache/` and `ShaderCache/` accumulate tens of thousands of empty
+    /// hash buckets).
+    fn prune_empty_dirs(&self, _project: &Project) -> Vec<String> {
+        Vec::new()
+    }
     /// Carried files that record the project's absolute path. The source path
     /// in them is rewritten to the new worktree after cloning.
     fn relocated(&self, _project: &Project) -> Vec<String> {
@@ -185,6 +192,10 @@ pub fn write_once(project: &Project) -> Vec<String> {
 
 pub fn reflink_only(project: &Project) -> Vec<String> {
     adapter_for(project).map_or_else(Vec::new, |adapter| adapter.reflink_only(project))
+}
+
+pub fn prune_empty_dirs(project: &Project) -> Vec<String> {
+    adapter_for(project).map_or_else(Vec::new, |adapter| adapter.prune_empty_dirs(project))
 }
 
 pub fn relocated(project: &Project) -> Vec<String> {

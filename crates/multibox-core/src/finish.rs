@@ -172,7 +172,7 @@ pub fn finish(cwd: &Path, options: &FinishOptions) -> Result<FinishOutcome> {
         cwd,
         &RemoveOptions {
             path: options.path.clone(),
-            force: 0,
+            ..RemoveOptions::default()
         },
     )?;
     let keep_branch = options.keep_branch || config.keep_branch;

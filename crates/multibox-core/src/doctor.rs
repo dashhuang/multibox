@@ -145,6 +145,11 @@ fn check_repository(report: &mut Diagnosis, cwd: &Path) {
         }
         Err(err) => report.push("volume", Level::Warn, err.to_string()),
     }
+    if let Ok(volume) = multibox_clone::volume_at(&repo.worktree)
+        && let Some(warning) = crate::disk::low_headroom_warning(&volume)
+    {
+        report.push("space", Level::Warn, warning);
+    }
 
     let Ok(index) = Index::read(&repo.index_path(), repo.hash_len) else {
         report.push(

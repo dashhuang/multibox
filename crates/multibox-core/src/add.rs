@@ -867,6 +867,12 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
             ));
         }
     }
+    if capability.reflink
+        && let Ok(volume) = multibox_clone::volume_at(&target)
+        && let Some(warning) = crate::disk::low_headroom_warning(&volume)
+    {
+        observer.warn(&warning);
+    }
 
     if options.dry_run {
         return Ok(AddOutcome {

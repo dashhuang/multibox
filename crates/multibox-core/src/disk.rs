@@ -25,6 +25,30 @@ const GIB: u64 = 1 << 30;
 /// The largest VHDX Windows makes: 64 TiB.
 const MAX_IMAGE_GIB: u64 = 64 * 1024;
 
+/// ReFS keeps its allocator and container compaction fast only with generous
+/// free headroom; past 70% full (below 30% free), heavy metadata writes and
+/// reflink bursts can stall the volume for tens of seconds.
+const REFS_WARN_USED_PERCENT: u128 = 70;
+
+/// Returns a warning when `volume` is a ReFS volume with too little free
+/// headroom to keep metadata-heavy clones fast.
+pub fn low_headroom_warning(volume: &Volume) -> Option<String> {
+    if !volume.filesystem.eq_ignore_ascii_case("ReFS") || volume.total == 0 {
+        return None;
+    }
+    let used = volume.total.saturating_sub(volume.free);
+    if u128::from(used) * 100 < u128::from(volume.total) * REFS_WARN_USED_PERCENT {
+        return None;
+    }
+    let used_percent = (u128::from(used) * 100) / u128::from(volume.total);
+    Some(format!(
+        "{} is {used_percent}% full ({} free of {}); ReFS clones slow down sharply above 70% full — remove old worktrees or enlarge the Dev Drive",
+        volume.root,
+        size_text(volume.free),
+        size_text(volume.total),
+    ))
+}
+
 #[derive(Clone, Debug)]
 pub struct DiskStatus {
     /// The volume the repository is on.
@@ -763,5 +787,28 @@ mod tests {
         write_kept(common, &[]).unwrap();
         assert!(read_kept(common).is_empty());
         assert!(!common.join(KEPT_FILE).exists());
+    }
+
+    #[test]
+    fn refs_low_headroom_warning_triggers_at_seventy_percent_used() {
+        let volume = |filesystem: &str, free_gib: u64, total_gib: u64| Volume {
+            root: "V:\\".to_owned(),
+            filesystem: filesystem.to_owned(),
+            reflink: filesystem.eq_ignore_ascii_case("ReFS"),
+            free: free_gib * GIB,
+            total: total_gib * GIB,
+            fixed: true,
+        };
+
+        assert!(low_headroom_warning(&volume("ReFS", 301, 1000)).is_none());
+        let at_cutoff = low_headroom_warning(&volume("ReFS", 300, 1000)).unwrap();
+        assert!(at_cutoff.contains("70% full"), "{at_cutoff}");
+        let busy = low_headroom_warning(&volume("refs", 256, 1024)).unwrap();
+        assert!(busy.contains("75% full"), "{busy}");
+        assert!(busy.contains("256.0 GiB free of 1024.0 GiB"), "{busy}");
+
+        assert!(low_headroom_warning(&volume("NTFS", 10, 1000)).is_none());
+        assert!(low_headroom_warning(&volume("APFS", 10, 1000)).is_none());
+        assert!(low_headroom_warning(&volume("ReFS", 0, 0)).is_none());
     }
 }

@@ -310,13 +310,27 @@ testing:
   `git multibox add` reports the variable that prevents this, and
   `eval "$(git multibox env)"` sets it. Passing `--project-path` works too.
 - **`remove` refuses while an editor has the worktree open.** `--force` overrides.
-- **A Cindy runtime lease prevents removal and finish.** Stop the session and
-  wait for Cindy to release the lease first. This also applies to `--force` and
-  to the UI's cleanup of already merged worktrees. Leases are read across local
-  Cindy profiles (including development and Host profiles), the older shared
-  lease directory, and `XDT_USER_DATA_DIR` / `CINDY_HOST_DATA_DIR` when set.
-  Unreadable lease evidence stays protective. Multibox does not remove leases
-  or waive them based on a PID or age: a detached child may still be writing.
+- **A Cindy runtime lease prevents removal and finish.** This also applies to
+  `--force` and to the UI's cleanup of already merged worktrees. Leases are read
+  across local Cindy profiles (including development and Host profiles), the
+  older shared lease directory, and `XDT_USER_DATA_DIR` / `CINDY_HOST_DATA_DIR`
+  when set. Multibox never changes them. Two kinds no longer protect:
+  - **The asking session's own.** A session done with its worktree can run
+    `git multibox remove .` inside it: the Cindy process holding the lease is
+    an ancestor of the command, and the command runs in that worktree. Other
+    sessions, even of the same Cindy, are still refused. On Windows the `git`
+    that runs multibox keeps the directory from moving, so the removal
+    finishes in the background within moments of the command exiting
+    (`--json` reports `"afterExit": true`).
+  - **A stale one.** Its Cindy process has exited (its pid is gone, or now
+    belongs to a process with another start time) and the file has missed two
+    heartbeats. Until then a detached child may still be writing.
+
+  Past such a lease the worktree is moved aside whole or not at all: if a
+  program still has files open in it, nothing is removed. The usual checks
+  still apply, so uncommitted work needs `--force` and an open editor refuses.
+  Leases without an owner pid or heartbeat, and unreadable ones, always
+  protect.
 
 ## As a library
 

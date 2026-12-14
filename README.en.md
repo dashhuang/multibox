@@ -129,6 +129,7 @@ Standard `git worktree` subcommands (`list`, `lock`, `unlock`, `move`, `prune`, 
 - **Working beside an open main editor**:
   - In a Unity worktree without its own editor, bare CLI tools can fall back to an already open main editor. Run `eval "$(git multibox env)"` to pin tools to the worktree, or pass `--project-path`.
   - `remove` and `finish` refuse while an editor has the target worktree open (`remove -f` overrides).
+  - A worktree a Cindy session uses cannot be removed or finished, not even with `-f`, except by that session: `git multibox remove .` inside its own worktree removes it (on Windows, in the background right after the command exits). A lease whose Cindy has exited and missed two heartbeats no longer blocks.
 - **Extra `add` flags** (in addition to all `git worktree add` options):
   - `--from <worktree>` clones from another worktree instead of the current one.
   - `--no-cache` skips ignored caches.

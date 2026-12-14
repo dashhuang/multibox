@@ -1901,7 +1901,7 @@ checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
 
 [[package]]
 name = "git-multibox"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "libc",
  "multibox-clone",
@@ -3720,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "multibox-clone"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "libc",
  "tempfile",
@@ -3729,7 +3729,7 @@ dependencies = [
 
 [[package]]
 name = "multibox-core"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "ignore",
  "libc",
@@ -3744,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "multibox-ui"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "async-channel",
  "embed-resource",
@@ -5750,9 +5750,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash",
  "indexmap",

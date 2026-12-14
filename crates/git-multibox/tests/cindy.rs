@@ -1,11 +1,14 @@
 //! Runtime leases protect even a clean, already merged worktree, including
-//! when a session started after the UI's last status snapshot.
+//! when a session started after the UI's last status snapshot. Only the
+//! session holding one may remove its worktree, from inside it, and a lease
+//! its exited Cindy stopped refreshing no longer counts.
 
 use multibox_core::git;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 fn sh(dir: &Path, args: &[&str]) -> String {
@@ -50,23 +53,39 @@ impl Fixture {
         }
     }
 
+    /// A lease held by this test process, which starts every command it runs.
     fn occupy(&self) {
-        fs::write(
-            &self.lease,
-            json!({
-                "version": 1, "pid": std::process::id(), "path": self.task,
-            })
-            .to_string(),
-        )
-        .unwrap();
+        self.occupy_as(std::process::id(), None);
+    }
+
+    fn occupy_as(&self, pid: u32, heartbeat_ms: Option<u64>) {
+        let mut lease = json!({ "version": 1, "pid": pid, "path": self.task });
+        if let Some(heartbeat) = heartbeat_ms {
+            lease["heartbeatMs"] = heartbeat.into();
+        }
+        fs::write(&self.lease, lease.to_string()).unwrap();
+    }
+
+    /// Ages the lease as if its owner had stopped refreshing it an hour ago.
+    fn age_lease(&self) {
+        fs::File::options()
+            .write(true)
+            .open(&self.lease)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3_600))
+            .unwrap();
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_in(&self.main, args)
+    }
+
+    fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
         // The child has its own profile environment; parallel tests and the
         // real Cindy profile are never changed.
         let mut command = Command::new(env!("CARGO_BIN_EXE_git-multibox"));
         command
-            .current_dir(&self.main)
+            .current_dir(dir)
             .args(args)
             .env("APPDATA", &self.app_data)
             .env("XDG_CONFIG_HOME", &self.app_data)
@@ -81,11 +100,15 @@ impl Fixture {
     }
 
     fn assert_refused(&self, args: &[&str]) {
+        self.assert_refused_in(&self.main, args, "Cindy session");
+    }
+
+    fn assert_refused_in(&self, dir: &Path, args: &[&str], reason: &str) {
         let before = sh(&self.main, &["rev-parse", "HEAD"]);
-        let output = self.run(args);
+        let output = self.run_in(dir, args);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{args:?}: {error}");
-        assert!(error.contains("Cindy session"), "{args:?}: {error}");
+        assert!(error.contains(reason), "{args:?}: {error}");
         assert!(self.task.join("README.md").is_file());
         assert_eq!(sh(&self.main, &["rev-parse", "HEAD"]), before);
         assert!(
@@ -112,6 +135,65 @@ impl Fixture {
                     .to_string_lossy()
                     .starts_with(".multibox-trash-"))
         );
+    }
+
+    fn assert_removed(&self, output: &Output) {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!self.task.exists());
+        assert!(
+            !git::worktrees(&self.main)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.path.file_name() == Some("task".as_ref()))
+        );
+    }
+}
+
+/// A process that keeps running in `dir`, holding it as its working directory.
+fn keep_running_in(dir: &Path, seconds: u32) -> Child {
+    let mut command = if cfg!(windows) {
+        let mut ping = Command::new("ping");
+        ping.args(["-n", &(seconds + 1).to_string(), "127.0.0.1"]);
+        ping
+    } else {
+        let mut sleep = Command::new("sleep");
+        sleep.arg(seconds.to_string());
+        sleep
+    };
+    command
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// The pid of a process that has already exited.
+fn exited_pid() -> u32 {
+    let mut child = Command::new("git")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
+#[cfg(windows)]
+fn eventually(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -161,4 +243,99 @@ fn finish_refuses_before_merging_an_active_sessions_branch() {
     fixture.occupy();
     fixture.assert_refused(&["finish", "--wait", "../task"]);
     assert!(!fixture.main.join("feature").exists());
+}
+
+#[test]
+fn the_session_holding_a_worktree_removes_it_from_inside() {
+    let fixture = Fixture::new();
+    fixture.occupy();
+    // Its lease does not stand in for --force.
+    fs::write(fixture.task.join("notes"), "unsaved\n").unwrap();
+    fixture.assert_refused_in(&fixture.task, &["remove", "--wait", "."], "--force");
+    fs::remove_file(fixture.task.join("notes")).unwrap();
+    let output = fixture.run_in(&fixture.task, &["remove", "--wait", "."]);
+    fixture.assert_removed(&output);
+    assert!(
+        !sh(&fixture.main, &["branch", "--list", "task"])
+            .trim()
+            .is_empty()
+    );
+}
+
+#[test]
+fn another_session_cannot_remove_the_worktree_even_from_inside() {
+    let fixture = Fixture::new();
+    let mut other = keep_running_in(&std::env::temp_dir(), 60);
+    fixture.occupy_as(other.id(), Some(1_000));
+    fixture.age_lease();
+    fixture.assert_refused_in(&fixture.task, &["remove", "--wait", "."], "Cindy session");
+    other.kill().unwrap();
+    other.wait().unwrap();
+}
+
+#[test]
+fn an_exited_cindys_lease_stops_protecting_once_it_misses_two_heartbeats() {
+    let fixture = Fixture::new();
+    fixture.occupy_as(exited_pid(), Some(1_000));
+    // A detached child may still work there until the lease goes stale.
+    fixture.assert_refused(&["remove", "--wait", "../task"]);
+    // Without a heartbeat there is no telling when that would be.
+    fixture.occupy_as(exited_pid(), None);
+    fixture.age_lease();
+    fixture.assert_refused(&["remove", "--wait", "../task"]);
+    fixture.occupy_as(exited_pid(), Some(1_000));
+    fixture.age_lease();
+    fixture.assert_removed(&fixture.run(&["remove", "--wait", "../task"]));
+}
+
+#[cfg(windows)]
+#[test]
+fn past_a_stale_lease_a_worktree_held_open_is_left_untouched() {
+    let fixture = Fixture::new();
+    fixture.occupy_as(exited_pid(), Some(1_000));
+    fixture.age_lease();
+    let mut holder = keep_running_in(&fixture.task, 60);
+    fixture.assert_refused_in(
+        &fixture.main,
+        &["remove", "--wait", "../task"],
+        "nothing was removed",
+    );
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+}
+
+/// On Windows the `git` that runs multibox keeps the worktree it was started
+/// in from moving, so the removal finishes once that command has exited.
+#[cfg(windows)]
+#[test]
+fn removing_ones_own_worktree_finishes_after_the_command_running_there_exits() {
+    let fixture = Fixture::new();
+    fixture.occupy();
+    let mut holder = keep_running_in(&fixture.task, 2);
+    let output = fixture.run_in(&fixture.task, &["remove", "--json", "."]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("\"afterExit\":true"), "{stdout}");
+    holder.wait().unwrap();
+    eventually("the handed-over removal", || !fixture.task.exists());
+    eventually("the background purge", || {
+        !fixture
+            .main
+            .parent()
+            .unwrap()
+            .read_dir()
+            .unwrap()
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".multibox-trash-")
+            })
+    });
+    fixture.assert_removed(&output);
 }

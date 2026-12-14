@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const TRASH_PREFIX: &str = ".multibox-trash-";
 
@@ -21,10 +22,17 @@ const BACKGROUND_PURGE_THREADS: usize = 2;
 #[cfg(not(target_os = "macos"))]
 const BACKGROUND_PURGE_THREADS: usize = 4;
 
+#[derive(Debug, Default, Clone)]
 pub struct RemoveOptions {
     pub path: String,
     /// Number of `--force` flags, with the same meaning as in `git worktree remove`.
     pub force: u8,
+    /// Directory the removal was asked from. A Cindy session asking from
+    /// inside its own worktree may remove it despite its runtime lease.
+    pub requested_from: Option<PathBuf>,
+    /// Leases of the session that asked for this removal and handed it over
+    /// to finish once its command had exited; see [`Handover`].
+    pub handed_over: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -32,7 +40,24 @@ pub struct RemoveOutcome {
     pub path: PathBuf,
     /// Directory still being deleted, when removal was deferred.
     pub trash: Option<PathBuf>,
+    /// Set when nothing was removed yet: see [`Handover`].
+    pub handover: Option<Handover>,
 }
+
+/// A session asked to remove its own worktree, but a command it runs there,
+/// typically the `git` that started multibox, keeps the directory from moving
+/// on Windows. Run [`remove_handed_over`] from `main` once that command exits.
+#[derive(Debug, Clone)]
+pub struct Handover {
+    /// The main worktree, a directory outside the one being removed.
+    pub main: PathBuf,
+    /// The asking session's leases, to stay waived without it.
+    pub leases: Vec<PathBuf>,
+}
+
+/// How long a handed-over removal waits for the asking command to exit.
+const HANDOVER_PATIENCE: Duration = Duration::from_secs(60);
+const HANDOVER_RETRY: Duration = Duration::from_millis(200);
 
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
@@ -103,9 +128,24 @@ fn detach_contents(target: &Path, trash: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether moving a directory failed because a program has something open in
+/// it, which on Windows includes a process whose working directory is there.
+fn held_open(err: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows)
+        && matches!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        )
+}
+
 /// Removes a linked worktree with the semantics of `git worktree remove`:
 /// a dirty or locked worktree needs `--force`, the main worktree is refused.
-/// A Cindy runtime lease always prevents removal, including with `--force`.
+/// A Cindy runtime lease prevents removal, including with `--force`, unless
+/// its owner has exited and stopped refreshing it, or the session holding it
+/// asks from inside the worktree. Past such a lease the worktree is only ever
+/// moved aside as a whole, so nothing is deleted while a program has it open.
 ///
 /// Returns right after detaching the contents. The caller decides how to run
 /// [`purge_trash`] on [`RemoveOutcome::trash`], typically in a background process.
@@ -158,8 +198,17 @@ pub fn remove(cwd: &Path, options: &RemoveOptions) -> Result<RemoveOutcome> {
     let trash = trash_path(&target).filter(|_| !has_submodules);
     // Re-read runtime evidence immediately before changing the directory. This
     // also applies to --force: it only authorizes discarding local changes.
-    crate::cindy::refuse_if_in_use(&target)?;
+    let occupancy = crate::cindy::occupancy(
+        &target,
+        options.requested_from.as_deref(),
+        &options.handed_over,
+    )?;
+    crate::cindy::refuse_active(&target, &occupancy)?;
     refuse_if_unity_in_use(&repo, options.force > 0)?;
+    if occupancy.waived() {
+        let main = list[0].path.clone();
+        return remove_whole(&target, &main, trash.as_deref(), &args, occupancy.requester);
+    }
     if let Some(trash) = &trash {
         if detach_contents(&target, trash).is_ok() {
             if let Err(err) = git::quiet(cwd, &args) {
@@ -170,6 +219,7 @@ pub fn remove(cwd: &Path, options: &RemoveOptions) -> Result<RemoveOutcome> {
             return Ok(RemoveOutcome {
                 path: target,
                 trash: Some(trash.clone()),
+                handover: None,
             });
         }
     }
@@ -181,7 +231,71 @@ pub fn remove(cwd: &Path, options: &RemoveOptions) -> Result<RemoveOutcome> {
     Ok(RemoveOutcome {
         path: target,
         trash: None,
+        handover: None,
     })
+}
+
+/// Removes a worktree whose lease was waived, all at once or not at all: the
+/// lease no longer says whether a program still works in it, and `git worktree
+/// remove` would delete file by file around anything held open.
+fn remove_whole(
+    target: &Path,
+    main: &Path,
+    trash: Option<&Path>,
+    args: &[&str],
+    requester: Vec<PathBuf>,
+) -> Result<RemoveOutcome> {
+    let trash = trash.ok_or_else(|| {
+        Error::new(format!(
+            "{} has submodules, which only git can remove; stop the Cindy session using it first",
+            target.display()
+        ))
+    })?;
+    // Asked from inside, this process must not be what holds the worktree.
+    if std::env::current_dir().is_ok_and(|dir| crate::cindy::inside(&dir, target)) {
+        std::env::set_current_dir(main)?;
+    }
+    if let Err(err) = detach_contents(target, trash) {
+        if held_open(&err) && !requester.is_empty() {
+            return Ok(RemoveOutcome {
+                path: target.to_path_buf(),
+                trash: None,
+                handover: Some(Handover {
+                    main: main.to_path_buf(),
+                    leases: requester,
+                }),
+            });
+        }
+        return Err(Error::new(format!(
+            "cannot move {} aside ({err}); a program may still have files open there, so nothing was removed",
+            target.display()
+        )));
+    }
+    if let Err(err) = git::quiet(main, args) {
+        let _ = fs::remove_dir_all(target);
+        fs::rename(trash, target)?;
+        return Err(err);
+    }
+    Ok(RemoveOutcome {
+        path: target.to_path_buf(),
+        trash: Some(trash.to_path_buf()),
+        handover: None,
+    })
+}
+
+/// Finishes a removal handed over by [`remove`]: retries from the main
+/// worktree until the command that asked for it has exited. Every check runs
+/// again on each attempt; if the worktree stays held open past a minute, it is
+/// left as it was.
+pub fn remove_handed_over(main: &Path, options: &RemoveOptions) -> Result<RemoveOutcome> {
+    let deadline = Instant::now() + HANDOVER_PATIENCE;
+    loop {
+        let outcome = remove(main, options)?;
+        if outcome.handover.is_none() || Instant::now() >= deadline {
+            return Ok(outcome);
+        }
+        std::thread::sleep(HANDOVER_RETRY);
+    }
 }
 
 /// Deletes a directory created by [`remove`]. Any other path is refused, so a

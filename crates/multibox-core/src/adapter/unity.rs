@@ -114,6 +114,13 @@ impl Adapter for Unity {
         vec![format!("/{}", project.path("Library/Artifacts/"))]
     }
 
+    /// `Library/` holds generated caches (`BuildCache/`, `ShaderCache/`, etc.)
+    /// that create directories on demand; empty buckets carry no state, whereas
+    /// empty folders in `Assets/` are tracked via `.meta` files and stay.
+    fn prune_empty_dirs(&self, project: &Project) -> Vec<String> {
+        vec![format!("/{}", project.path("Library/"))]
+    }
+
     fn volatile_files(&self, project: &Project) -> Vec<String> {
         ["Library/ArtifactDB", "Library/SourceAssetDB"]
             .iter()
