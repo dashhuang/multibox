@@ -1146,13 +1146,7 @@ mod tests {
     fn carried_roots_the_worktree_ignores_need_no_walk() {
         let (_temp, repo) = repo_with(
             "Library/\n/Top/\nsub/Deep/\n*.csproj\n",
-            &[
-                "Library/a/b",
-                "Top/x",
-                "sub/Deep/y",
-                "Game.csproj",
-                ":odd/z",
-            ],
+            &["Library/a/b", "Top/x", "sub/Deep/y", "Game.csproj"],
         );
         assert!(carried_caches_ignored(&repo, &[]));
         assert!(carried_caches_ignored(
@@ -1173,13 +1167,20 @@ mod tests {
 
     #[test]
     fn a_carried_root_the_worktree_does_not_ignore_needs_the_walk() {
-        let (_temp, repo) = repo_with("Library/\n", &["Library/a", "Local/b", ":odd/c"]);
+        let (_temp, repo) = repo_with("Library/\n", &["Library/a", "Local/b"]);
         assert!(!carried_caches_ignored(
             &repo,
             &groups(&[&["Library"], &["Local"]])
         ));
         // A name git would read as pathspec magic is still asked about plainly.
-        assert!(!carried_caches_ignored(&repo, &groups(&[&[":odd"]])));
+        // A colon is not a legal file name character on Windows, so only Unix
+        // can create such a directory.
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(repo.worktree.join(":odd")).unwrap();
+            fs::write(repo.worktree.join(":odd/c"), b"c").unwrap();
+            assert!(!carried_caches_ignored(&repo, &groups(&[&[":odd"]])));
+        }
         // An empty group can never be confirmed.
         assert!(!carried_caches_ignored(&repo, &groups(&[&[]])));
     }
