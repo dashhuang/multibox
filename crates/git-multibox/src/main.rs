@@ -15,8 +15,8 @@ use multibox_core::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -88,52 +88,148 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
-#[derive(Default)]
+const CLONE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+const PHASE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+struct ActiveTicker {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    worker: JoinHandle<()>,
+}
+
+impl ActiveTicker {
+    fn spawn<F>(interval: Duration, mut on_tick: F) -> Self
+    where
+        F: FnMut(Duration) + Send + 'static,
+    {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = stop.clone();
+        let started = Instant::now();
+        let worker = std::thread::spawn(move || {
+            let (lock, cvar) = &*signal;
+            let mut next_tick = started + interval;
+            let mut stopped = lock.lock().unwrap_or_else(|err| err.into_inner());
+            while !*stopped {
+                let remaining = next_tick.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    drop(stopped);
+                    on_tick(started.elapsed());
+                    next_tick = Instant::now() + interval;
+                    stopped = lock.lock().unwrap_or_else(|err| err.into_inner());
+                    continue;
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(stopped, remaining)
+                    .unwrap_or_else(|err| err.into_inner());
+                stopped = guard;
+            }
+        });
+        Self { stop, worker }
+    }
+
+    fn finish(self) {
+        let (lock, cvar) = &*self.stop;
+        *lock.lock().unwrap_or_else(|err| err.into_inner()) = true;
+        cvar.notify_all();
+        let _ = self.worker.join();
+    }
+}
+
 struct Terminal {
-    stop: Arc<AtomicBool>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    ticker: Mutex<Option<ActiveTicker>>,
+    phase_interval: Duration,
+    emit: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+impl Default for Terminal {
+    fn default() -> Self {
+        Self::with_emitter(PHASE_HEARTBEAT_INTERVAL, |line| eprintln!("{line}"))
+    }
+}
+
+impl Terminal {
+    fn with_emitter<F>(phase_interval: Duration, emit: F) -> Self
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        Self {
+            ticker: Mutex::new(None),
+            phase_interval,
+            emit: Arc::new(emit),
+        }
+    }
+
+    fn stop_ticker(&self) {
+        if let Some(ticker) = self
+            .ticker
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            ticker.finish();
+        }
+    }
+
+    fn start_ticker<F>(&self, interval: Duration, on_tick: F)
+    where
+        F: FnMut(Duration) + Send + 'static,
+    {
+        self.stop_ticker();
+        *self.ticker.lock().unwrap_or_else(|err| err.into_inner()) =
+            Some(ActiveTicker::spawn(interval, on_tick));
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.stop_ticker();
+    }
 }
 
 impl Observer for Terminal {
     fn note(&self, message: &str) {
-        eprintln!("multibox: {message}");
+        (self.emit)(&format!("multibox: {message}"));
     }
 
     fn warn(&self, message: &str) {
-        eprintln!("multibox: warning: {message}");
+        (self.emit)(&format!("multibox: warning: {message}"));
     }
 
     fn clone_started(&self, files: u64, bytes: u64, progress: Arc<Progress>) {
-        eprintln!("multibox: cloning {files} files ({:.1} GiB)", gib(bytes));
-        let stop = self.stop.clone();
-        let started = Instant::now();
-        let worker = std::thread::spawn(move || {
-            let mut tick = 0u32;
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(250));
-                tick += 1;
-                if tick % 8 != 0 {
-                    continue;
-                }
-                let done = progress.files.load(Ordering::Relaxed);
-                let copied = progress.bytes.load(Ordering::Relaxed);
-                eprintln!(
-                    "multibox: {:>5.1}%  {done}/{files} files  {:.1}/{:.1} GiB  {:.0}s",
-                    done as f64 * 100.0 / files.max(1) as f64,
-                    gib(copied),
-                    gib(bytes),
-                    started.elapsed().as_secs_f32()
-                );
-            }
+        (self.emit)(&format!(
+            "multibox: cloning {files} files ({:.1} GiB)",
+            gib(bytes)
+        ));
+        let emit = self.emit.clone();
+        self.start_ticker(CLONE_HEARTBEAT_INTERVAL, move |elapsed| {
+            let done = progress.files.load(Ordering::Relaxed);
+            let copied = progress.bytes.load(Ordering::Relaxed);
+            emit(&format!(
+                "multibox: {:>5.1}%  {done}/{files} files  {:.1}/{:.1} GiB  {:.0}s",
+                done as f64 * 100.0 / files.max(1) as f64,
+                gib(copied),
+                gib(bytes),
+                elapsed.as_secs_f32()
+            ));
         });
-        *self.worker.lock().unwrap() = Some(worker);
     }
 
     fn clone_finished(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.lock().unwrap().take() {
-            let _ = worker.join();
-        }
+        self.stop_ticker();
+    }
+
+    fn phase_started(&self, name: &str) {
+        let label = name.to_owned();
+        let emit = self.emit.clone();
+        self.start_ticker(self.phase_interval, move |elapsed| {
+            emit(&format!(
+                "multibox: {label} ({:.0}s)",
+                elapsed.as_secs_f32()
+            ));
+        });
+    }
+
+    fn phase_finished(&self) {
+        self.stop_ticker();
     }
 }
 
@@ -1216,5 +1312,37 @@ mod tests {
         let b1 = parent_b.join(".multibox-trash-three-3");
         let unique = dedup_purge_targets(vec![a1.clone(), a2, b1.clone()]);
         assert_eq!(unique, vec![a1, b1]);
+    }
+
+    #[test]
+    fn terminal_phase_heartbeat_stays_silent_for_fast_phases_and_ticks_for_slow_ones() {
+        use super::{Observer, Progress, Terminal};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = lines.clone();
+        let terminal = Terminal::with_emitter(Duration::from_millis(25), move |line| {
+            captured.lock().unwrap().push(line.to_owned());
+        });
+
+        terminal.phase_started("scanning files");
+        terminal.phase_finished();
+        assert!(lines.lock().unwrap().is_empty());
+
+        terminal.clone_started(10, 1024, Arc::new(Progress::default()));
+        terminal.clone_finished();
+
+        terminal.phase_started("refreshing index");
+        std::thread::sleep(Duration::from_millis(80));
+        terminal.phase_finished();
+
+        let emitted = lines.lock().unwrap();
+        assert!(
+            emitted
+                .iter()
+                .any(|line| line.starts_with("multibox: refreshing index (")),
+            "expected refreshing index heartbeat after clone_finished, got: {emitted:?}"
+        );
     }
 }

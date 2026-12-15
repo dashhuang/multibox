@@ -19,6 +19,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+struct PhaseGuard<'a>(&'a dyn Observer);
+
+impl<'a> PhaseGuard<'a> {
+    fn start(observer: &'a dyn Observer, name: &str) -> Self {
+        observer.phase_started(name);
+        Self(observer)
+    }
+}
+
+impl Drop for PhaseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.phase_finished();
+    }
+}
+
 /// How files reach the new worktree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
@@ -51,6 +66,8 @@ pub trait Observer: Sync {
     fn warn(&self, _message: &str) {}
     fn clone_started(&self, _files: u64, _bytes: u64, _progress: Arc<Progress>) {}
     fn clone_finished(&self) {}
+    fn phase_started(&self, _name: &str) {}
+    fn phase_finished(&self) {}
 }
 
 #[derive(Debug)]
@@ -321,20 +338,29 @@ fn refresh_stat_skipping(
 /// Installs the source index in the new worktree, then makes the worktree an
 /// exact checkout of its HEAD. Files the source had modified, staged or deleted
 /// are the only ones git has to touch.
-fn finish_checkout(plan: &mut Plan, new: &Repo, threads: Option<usize>) -> Result<()> {
+fn finish_checkout(
+    plan: &mut Plan,
+    new: &Repo,
+    threads: Option<usize>,
+    observer: &dyn Observer,
+) -> Result<()> {
     let index = plan
         .index
         .as_mut()
         .ok_or_else(|| Error::new("no index to install"))?;
-    refresh_stat_skipping(
-        index,
-        &plan.repo.worktree,
-        &plan.repo.index_path(),
-        &new.worktree,
-        &plan.skipped_tracked,
-        threads,
-    );
-    fs::write(new.index_path(), index.to_worktree_bytes()?)?;
+    {
+        let _phase = PhaseGuard::start(observer, "refreshing index");
+        refresh_stat_skipping(
+            index,
+            &plan.repo.worktree,
+            &plan.repo.index_path(),
+            &new.worktree,
+            &plan.skipped_tracked,
+            threads,
+        );
+        fs::write(new.index_path(), index.to_worktree_bytes()?)?;
+    }
+    let _phase = PhaseGuard::start(observer, "checking out");
     git::quiet(&new.worktree, &["reset", "--hard", "--quiet"])
 }
 
@@ -809,14 +835,17 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
         && capability.same_volume
         && config.share_write_once;
     let target_commit = resolve_target_commit(cwd, &options.git_args, &options.path);
-    let mut plan = build_plan_for_target(
-        &source,
-        target_commit.as_deref(),
-        options.carry,
-        frugal,
-        share,
-        options.threads,
-    )?;
+    let mut plan = {
+        let _phase = (!options.dry_run).then(|| PhaseGuard::start(observer, "scanning files"));
+        build_plan_for_target(
+            &source,
+            target_commit.as_deref(),
+            options.carry,
+            frugal,
+            share,
+            options.threads,
+        )?
+    };
     if strategy == Strategy::Reflink && !capability.reflink {
         return Err(Error::new(format!(
             "reflinks are unavailable here ({}, same volume: {}); run `git multibox doctor`",
@@ -899,7 +928,13 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
         git_args.push("--no-checkout");
     }
     git_args.extend(options.git_args.iter().map(String::as_str));
-    git::run(cwd, &git_args)?;
+    {
+        let _phase = plan
+            .index
+            .is_none()
+            .then(|| PhaseGuard::start(observer, "checking out"));
+        git::run(cwd, &git_args)?;
+    }
 
     let hook_needed = plan.index.is_some();
     let mut scanned_for_unignored = false;
@@ -938,7 +973,7 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
         relocate(&plan, &new.worktree, &mut warnings)?;
         if plan.index.is_some() {
             let started = Instant::now();
-            finish_checkout(&mut plan, &new, options.threads)?;
+            finish_checkout(&mut plan, &new, options.threads, observer)?;
             observer.note(&format!(
                 "checked out in {:.1}s",
                 started.elapsed().as_secs_f32()
@@ -946,6 +981,7 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
         }
         // Only now does the worktree hold the checked-out commit's own .gitignore files.
         if options.carry && !carried_caches_ignored(&new, &plan.carried_root_groups) {
+            let _phase = PhaseGuard::start(observer, "checking untracked files");
             drop_unignored(&new, options.threads, &mut warnings);
             scanned_for_unignored = true;
         }
@@ -960,6 +996,7 @@ pub fn add(cwd: &Path, options: &AddOptions, observer: &dyn Observer) -> Result<
     match result {
         Ok((new, report)) => {
             if hook_needed {
+                let _phase = PhaseGuard::start(observer, "running post-checkout hook");
                 run_post_checkout(&new, observer);
             }
             let capability = report.capability.clone().unwrap_or(capability);

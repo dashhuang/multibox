@@ -1901,7 +1901,7 @@ checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
 
 [[package]]
 name = "git-multibox"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "libc",
  "multibox-clone",
@@ -3720,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "multibox-clone"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "libc",
  "tempfile",
@@ -3729,7 +3729,7 @@ dependencies = [
 
 [[package]]
 name = "multibox-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "ignore",
  "libc",
@@ -3744,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "multibox-ui"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "async-channel",
  "embed-resource",

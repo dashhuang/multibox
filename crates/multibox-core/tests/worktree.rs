@@ -2165,3 +2165,50 @@ fn unity_add_prunes_empty_library_dirs_but_keeps_non_empty_and_empty_asset_dirs(
     assert!(wt.join("client/Assets/Gen/used.txt").is_file());
     assert!(wt.join("client/Assets/Gen/EmptySub").is_dir());
 }
+
+#[test]
+fn add_emits_balanced_post_clone_phases_and_keeps_dry_run_silent() {
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct PhaseRecorder {
+        events: Mutex<Vec<String>>,
+    }
+
+    impl Observer for PhaseRecorder {
+        fn phase_started(&self, name: &str) {
+            self.events.lock().unwrap().push(format!("start:{name}"));
+        }
+
+        fn phase_finished(&self) {
+            self.events.lock().unwrap().push("finish".to_owned());
+        }
+    }
+
+    let (_temp, repo) = unity_repo();
+
+    let dry_recorder = PhaseRecorder::default();
+    let mut dry = options("../wt-dry", &["--detach"]);
+    dry.dry_run = true;
+    add(&repo, &dry, &dry_recorder).unwrap();
+    assert!(dry_recorder.events.lock().unwrap().is_empty());
+
+    let recorder = PhaseRecorder::default();
+    add(&repo, &options("../wt", &["--detach"]), &recorder).unwrap();
+    let events = recorder.events.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec![
+            "start:scanning files",
+            "finish",
+            "start:refreshing index",
+            "finish",
+            "start:checking out",
+            "finish",
+            // No "checking untracked files": every carried cache is confirmed
+            // ignored in the new worktree, so the whole-tree walk is skipped.
+            "start:running post-checkout hook",
+            "finish",
+        ]
+    );
+}
